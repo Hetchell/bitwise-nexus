@@ -63,7 +63,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	record GenJob(long cx, long cy, long cz, Pos3 key, Future<Octree> future, boolean features, boolean cached, int epoch) {}
 	static final double[] PERLIN = new double[perlinRes + 1];
 	static volatile byte[] hotbar = new byte[]{};
-	public static String VERSION = "2.6-beta.3";
+	public static String VERSION = "2.6-beta.4";
 	volatile static String hoveredType;
 	static final double[] light = new double[3], sunColor = new double[3], ambColor = new double[3], skyColor = new double[3];
 	static final double[] SUN_LOW = { 1, 0.5, 0 }, SUN_DAY = { 1, 1, 1 }, SUN_NIGHT = { 0.3, 0.3, 0.5 };
@@ -2167,58 +2167,39 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	// ------------------------------------------------------------------ world generation
 
-	/** Load/generate the destination's complete vertical chunk column before resolving ground.
-	 * This deliberately runs synchronously for teleports: using a noise estimate here can
-	 * put the player at absurd heights when coordinates exceed the precision of the noise.
-	 */
-	private static void ensureGroundColumn(long bx, long bz) {
-		final long cx = Math.floorDiv(bx, SIZE), cz = Math.floorDiv(bz, SIZE);
-		final long first = Math.floorDiv(topBound(), SIZE);
-		final long last = Math.floorDiv(surfaceBottom() - 1, SIZE);
-		for (long cy = first; cy <= last; cy++) {
-			if (world.chunk(cx, cy, cz) != World.UNLOADED) continue;
-			final Pos3 key = new Pos3(cx, cy, cz);
-			Cold saved = savedChunks.get(key);
-			if (saved == null) {
-				saved = chunkCache.remove(key);
-				if (saved != null) cacheBytes -= sizeOf(saved);
-			}
-			final Octree data = saved == null ? generate(cx, cy, cz) : restore(saved);
-			final int slot = world.slot(cx, cy, cz);
-			if (world.present[slot] && !world.matches(slot, cx, cy, cz)) unloadSlot(slot);
-			world.put(cx, cy, cz, data);
-			applyPending(cx, cy, cz);
-		}
+	private static Octree columnChunk(long cx, long cy, long cz) {
+		final Octree w = world.chunk(cx, cy, cz);
+		if (w != World.UNLOADED) return w;
+		final Pos3 key = new Pos3(cx, cy, cz);
+		Cold saved = savedChunks.get(key);
+		if (saved == null) saved = chunkCache.get(key);
+		return saved == null ? generate(cx, cy, cz) : restore(saved);
 	}
 
 	static void groundY(long bx, long bz) {
-		ensureGroundColumn(bx, bz);
-		long yy = topBound();
-		final long end = surfaceBottom();
-		while (yy < end) {
-			final long cx = Math.floorDiv(bx, SIZE), cy = Math.floorDiv(yy, SIZE), cz = Math.floorDiv(bz, SIZE);
-			final Octree c = world.chunk(cx, cy, cz);
-			if (c == null) {
-				yy = Math.min(end, (cy + 1) * SIZE);
-				continue;
-			}
-			final int f = c.find((int) (bx & MASK), (int) (yy & MASK), (int) (bz & MASK));
-			if (f < 0) {
-				if (c.get((byte) (bx & MASK), (byte) (yy & MASK), (byte) (bz & MASK)) != AIR) {
-					Nexus.y.setValues(yy, -1.54);
+		final long cx = Math.floorDiv(bx, SIZE), cz = Math.floorDiv(bz, SIZE);
+		final long first = Math.floorDiv(topBound(), SIZE);
+		final long last = Math.floorDiv(surfaceBottom() - 1, SIZE);
+		final int lx = (int) (bx & MASK), lz = (int) (bz & MASK);
+		for (long cy = first; cy <= last; cy++) {
+			final Octree c = columnChunk(cx, cy, cz);
+			if (c == null) continue;
+			final long base = cy * SIZE;
+			int ly = 0;
+			while (ly < SIZE) {
+				final int f = c.find(lx, ly, lz);
+				if (f < 0) {
+					if (c.get((byte) lx, (byte) ly, (byte) lz) != AIR) { Nexus.y.setValues(base + ly, -1.54); return; }
+					ly++;
+				} else if ((f & 0xFF) != AIR) {
+					Nexus.y.setValues(base + ly, -1.54);
 					return;
+				} else {
+					ly = (ly | ((1 << (f >> 8)) - 1)) + 1;
 				}
-				yy++;
-			} else if ((f & 0xFF) != AIR) {
-				Nexus.y.setValues(yy, -1.54);
-				return;
-			} else {
-				yy = (yy | ((1L << (f >> 8)) - 1)) + 1;
 			}
 		}
-		// The generated column contains no solid terrain; use its finite lower boundary,
-		// never a potentially corrupted/unbounded noise estimate.
-		Nexus.y.setValue(end - 1.54);
+		Nexus.y.setValue(surfaceBottom() - 1.54);
 	}
 
 	/** Puts the camera at the title-screen view before the first frame. No ground search, no spawn column generation. */
@@ -2614,6 +2595,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			Arrays.fill(g, 1f);
 		} else {
 			fillDensityGrid(g, lift, baseX, baseY, baseZ);
+			boolean anySolid = false; // no positive sample => every interpolated value is <= 0 => nothing to generate
+			for (int i = 0, len = n * ny * n; i < len; i++)
+				if (g[i] > 0) { anySolid = true; break; }
+			if (!anySolid) return null;
 		}
 		byte[] data = null;
 		float[] col = GEN_COL.get();
@@ -2626,23 +2611,37 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				float fx = (lx & 3) * 0.25f;
 				final double colLift = lift[kz * n + kx];
 				int base = kz * nyn + kx;
-				boolean any = false;
+				boolean any = false, all = true;
 				for (byte gy = 0; gy < ny; gy++) {
 					int i = base + gy * n;
 					float a = g[i] + fx * (g[i + 1] - g[i]);
 					float b = g[i + nyn] + fx * (g[i + nyn + 1] - g[i + nyn]);
 					col[gy] = a + fz * (b - a);
-					if (col[gy] > 0) any = true;
+					if (col[gy] > 0) any = true; else all = false;
 				}
 				if (!any)
 					continue;
 				layerSet = false;
+				if (all) { // solid from 8 voxels above the chunk to the bottom: every voxel is already below the surface skin
+					b1 = layer1(baseX + lx, wz);
+					b2 = layer2(baseX + lx, wz);
+					if (data == null)
+						data = denseBuf();
+					for (int ly = 0; ly < SIZE; ly++)
+						data[lx | (ly << SHIFT) | (lz << 2 * SHIFT)] = layerBlock(baseY + ly - TBASE, b1, b2, (int) (baseX + lx), (int) (baseY + ly), (int) wz);
+					continue;
+				}
 				boolean biomeSet = false;
 				byte top = GRASS, sub = DIRT;
 				int run = 0;
 				final double wob = colLift > 1 ? (noise3((baseX + lx) / 60.0, 0, wz / 60.0, 0x70) - 0.5) * 50 : 0;
-				for (byte ly = -8; ly < SIZE; ly++) {
+				for (int ly = -8; ly < SIZE; ly++) {
 					int t = ly + 8, cell = t >> 2;
+					if ((t & 3) == 0 && col[cell] <= 0 && col[cell + 1] <= 0) { // whole 4-voxel cell is air
+						run = 0;
+						ly += 3;
+						continue;
+					}
 					float d = col[cell] + (t & 3) * 0.25f * (col[cell + 1] - col[cell]);
 					if (d <= 0) {
 						run = 0;
@@ -2806,6 +2805,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private static final ThreadLocal<double[]> GEN_LIFT = ThreadLocal.withInitial(() -> new double[CAVE_N * CAVE_N]);
 	private static final ThreadLocal<float[]> GEN_COL = ThreadLocal.withInitial(() -> new float[CAVE_N + 2]);
 	private static final ThreadLocal<float[][]> CAVE_G = ThreadLocal.withInitial(() -> new float[2][CAVE_N * CAVE_N * CAVE_N]);
+	private static final ThreadLocal<double[]> CAVE_L2 = ThreadLocal.withInitial(() -> new double[(SIZE / CAVE_STEP) * (SIZE / CAVE_STEP)]);
 	private static final double MOSS_Y0 = 192, MOSS_Y1 = 256, MOSS_Y2 = 512, MOSS_Y3 = 768, MOSS_K = 2;
 	private static final byte[] ORES        = { COAL_ORE, COPPER_ORE, IRON_ORE, GRAVEL, COAL, COPPER, IRON, RUBY, SAPPHIRE, AMETHYST, EMERALD, GOLD, GOLD_ORE, DIAMOND, TANZANITE, RHODONITE, QUARTZ, TOPAZ };
 	private static final byte[] ORE_HOST    = { STONE, STONE, STONE, STONE, SLATE, SLATE, SLATE, MAGMA, MAGMA, MAGMA, MOSS, SLATE, STONE, MAGMA, MAGMA, MAGMA, MAGMA, MAGMA };
@@ -2865,6 +2865,20 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			case CB_BASALT:  return hardZone(wx, cy, wz, 0x51, 96.0, 0.84, BASALT_MAX_Y); // very rare magma caves
 		}
 		return 0;
+	}
+
+	private static double hardNoise(double wx, double cy, double wz, int seed, double scale, double threshold) {
+		return noise3(wx / scale, cy / (scale * 0.6), wz / scale, seed) >= threshold ? 1.0 : 0.0;
+	}
+
+	/** Same value as zoneWeight(), but the "is this cell in the magma layer" test is supplied (it only depends on the column). */
+	private static double zoneWeightCell(int biome, double wx, double cy, double wz, boolean magmaLayer) {
+		switch (biome) {
+			case CB_OBSIDIAN: return magmaLayer && cy <= OBSIDIAN_MAX_Y ? hardNoise(wx, cy, wz, 0x4F, 80.0, 0.78) : 0;
+			case CB_CRYSTAL:  return magmaLayer && cy <= CRYSTAL_MAX_Y ? hardNoise(wx, cy, wz, 0x50, 135.0, 0.76) : 0;
+			case CB_BASALT:   return magmaLayer && cy <= BASALT_MAX_Y ? hardNoise(wx, cy, wz, 0x51, 96.0, 0.84) : 0;
+			default: return zoneWeight(biome, wx, cy, wz);
+		}
 	}
 
 	/** Fog biome weight sampled at voxel centres, not the coarser cave-carving grid.
@@ -3013,7 +3027,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 		fillCaveGrids(ga, gb, baseX, baseY, baseZ);
 
-		int cells = SIZE / step;
+		final int cells = SIZE / step;
+		final double[] l2 = CAVE_L2.get(); // layer2 per (kx, kz) column, computed lazily
+		Arrays.fill(l2, Double.NaN);
 
 		int[] off = {
 				0, 1, n, n + 1,
@@ -3021,7 +3037,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		};
 
 		for (int kz = 0; kz < cells; kz++)
-			for (int ky = 0; ky < cells; ky++)
+			for (int ky = 0; ky < cells; ky++) {
+				final double cellY = (baseY + ky * step) + step / 2.0;
+				final double wTop = caveWidthAt(baseY + ky * step + step - 1); // widest the cave gets inside this row of cells
+				final boolean mossY = cellY > MOSS_Y0 && cellY < MOSS_Y3;      // the only heights where moss/snow zones exist
 				for (int kx = 0; kx < cells; kx++) {
 					int i = kz * nn + ky * n + kx;
 
@@ -3040,47 +3059,50 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 						if (b > bmax) bmax = b;
 					}
 
-					long cwx = baseX + kx * step, cwy = baseY + ky * step, cwz = baseZ + kz * step;
-					double cellY = cwy + step / 2.0;
+					final long cwx = baseX + kx * step, cwz = baseZ + kz * step;
+					final int col = kz * cells + kx;
+					double l2v = l2[col];
+					if (l2v != l2v) l2[col] = l2v = layer2(cwx, cwz);
+					final boolean magmaLayer = cellY - TBASE > l2v + LAYER_BLEND;
 
-					// widest possible shell, so the early-out is valid for every biome
-					double lim = CAVE_W + MAGMA_WALL_THICKNESS;
-					if (amin > lim || amax < -lim || bmin > lim || bmax < -lim)
+					// cheap bound: no biome can make the shell wider than this, so nothing in the cell can change
+					final double lim1 = magmaLayer ? wTop + MAGMA_WALL_THICKNESS : (mossY ? wTop * MOSS_K : wTop);
+					if (amin > lim1 || amax < -lim1 || bmin > lim1 || bmax < -lim1)
 						continue;
 
 					int biome = CB_NONE;
 					double cellMoss = 0; // "zone weight" for whichever biome won
 					for (int b : CB_ORDER) {
-						cellMoss = zoneWeight(b, cwx, cellY, cwz);
+						cellMoss = zoneWeightCell(b, cwx, cellY, cwz, magmaLayer);
 						if (cellMoss > 0) { biome = b; break; }
 					}
 					boolean magmaCave = biome == CB_OBSIDIAN || biome == CB_CRYSTAL || biome == CB_BASALT;
 					double shellMul = 1 + (MOSS_K - 1) * cellMoss;
 
+					final double lim2 = magmaCave ? wTop + MAGMA_WALL_THICKNESS : wTop * shellMul; // exact widest shell of this cell
+					if (amin > lim2 || amax < -lim2 || bmin > lim2 || bmax < -lim2)
+						continue;
+
 					for (int lz = 0; lz < step; lz++)
-						for (int ly = 0; ly < step; ly++)
+						for (int ly = 0; ly < step; ly++) {
+							final int y = ky * step + ly;
+							final int z = kz * step + lz;
+
+							final double caveWidth = caveWidthAt(baseY + y); // same curve as before, depends on y only
+							final double shell = magmaCave ? caveWidth + MAGMA_WALL_THICKNESS : caveWidth * shellMul;
+
+							final double fy = ly / (double) step;
+							final double fz = lz / (double) step;
+
 							for (int lx = 0; lx < step; lx++) {
 								int x = kx * step + lx;
-								int y = ky * step + ly;
-								int z = kz * step + lz;
 
 								int idx = x | (y << SHIFT) | (z << (2 * SHIFT));
 
 								if (data[idx] == AIR)
 									continue;
 
-								// Smooth transition from thin surface caves to full-width deep caves.
-								double worldY = baseY + y;
-								double t = (worldY - CAVE_SURFACE_Y) / (CAVE_FULL_DENSITY_Y - CAVE_SURFACE_Y);
-								t = Math.clamp(t, 0.0, 1.0);
-								t = t * t * (3.0 - 2.0 * t);
-
-								double caveWidth = CAVE_SURFACE_WIDTH + (CAVE_W - CAVE_SURFACE_WIDTH) * t;
-								double shell = magmaCave ? caveWidth + MAGMA_WALL_THICKNESS : caveWidth * shellMul;
-
 								double fx = lx / (double) step;
-								double fy = ly / (double) step;
-								double fz = lz / (double) step;
 
 								double a = tri(ga, i, fx, fy, fz);
 								if (a > shell || a < -shell)
@@ -3097,7 +3119,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 										data[idx] = CB_BLOCK[biome];
 								}
 							}
+						}
 				}
+			}
 	}
 
 	private static final int[][] DIRS = { {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1} };
@@ -3762,7 +3786,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	// ---- Desert glass spheres: rare, hollow 10x10x10 glass balls resting on desert sand ----
 	static final int GLASS_CELL = 256;          // one candidate per 256x256 area
-	static final int GLASS_PERCENT = 12;        // % of candidate cells that actually hold a sphere
+	static final int GLASS_PERCENT = 50;        // % of candidate cells that actually hold a sphere
 	static final double GLASS_DESERT_MAX = 0.6; // biome noise must be below this (desert is < 0.65)
 	static final int GLASS_SIZE = 10;
 	static final double GLASS_OUTER2 = 25.0; // shell between radius 4 and 5
@@ -4915,7 +4939,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			}
 		} else if (option == 2 && controlsUIEnabled) {
 			g2d.setColor(Color.white);
-			ln(g2d, "Bitwise Nexus " + VERSION + ", made on November 28, 2026");
+			ln(g2d, "Bitwise Nexus " + VERSION + ", made on November 30, 2026");
 			g2d.setColor(Color.red);
 			ln(g2d, "Interface controls: F1 to hide all, F3 toggles HUD, F4 toggles controls HUD");
 			g2d.setColor(Color.yellow);
@@ -5476,7 +5500,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				createWorldName = "";
 				createNameCaret = createNameAnchor = 0;
 				createNameScroll = 0;
-				ampEdit = Double.toString(amp);
+				ampEdit = Double.toString(createAmp);
 				ampCaret = ampAnchor = ampEdit.length();
 				ampEditFocused = false;
 				createSurvival = false;
@@ -5556,18 +5580,18 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	static final double[] AMPS = { 1, 10, 100 };
 	static final String[] AMP_NAMES = { "Normal Amp.", "High Amp.", "Ultra Amp." };
+	static volatile double createAmp = 1.0;
 
-	/** Applies the typed amplitude (or restores the last valid one) and unfocuses the field. */
 	private static void commitAmpEdit() {
 		ampEditFocused = false;
 		try {
 			double v = Double.parseDouble(ampEdit == null ? "" : ampEdit.trim());
 			if (!Double.isFinite(v) || v <= 0) throw new NumberFormatException();
-			amp = v;
+			createAmp = v;
 		} catch (NumberFormatException _) {
 			frontMessage = "Amplitude must be a finite positive number.";
 		}
-		ampEdit = Double.toString(amp);
+		ampEdit = Double.toString(createAmp);
 		ampCaret = ampAnchor = ampEdit.length();
 	}
 
@@ -5583,6 +5607,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			// Stop the title-screen preview before changing any player coordinates: it
 			// writes its own fixed X/Y/Z and enables flight every preview frame.
 			mainMenu = false;
+			amp = createAmp; // the preview no longer owns amp; use the amplitude chosen on the Create World screen
 			worldLoading = true;
 			worldLoadReadyAt = 0L;
 			fly = false;
@@ -5852,7 +5877,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final Point m = toMenu(sx, sy, createUiScale());
 		final Widget k = createLayout().hit(m.x, m.y);
 		final Wid id = k == null ? null : k.id();
-		if (ampEditFocused && id != Wid.AMP_FIELD) commitAmpEdit(); // leaving the field applies it
+		if (ampEditFocused && id != Wid.AMP_FIELD) commitAmpEdit();
 		if (id == null) return;
 		switch (id) {
 			case NAME -> {
@@ -5863,8 +5888,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			case CAVES -> caves = !caves;
 			case TERRAIN -> terrain3D = !terrain3D;
 			case AMP_NORMAL, AMP_HIGH, AMP_ULTRA -> {
-				amp = AMPS[id.ordinal() - Wid.AMP_NORMAL.ordinal()];
-				ampEdit = Double.toString(amp); ampCaret = ampAnchor = ampEdit.length(); ampEditFocused = false;
+				createAmp = AMPS[id.ordinal() - Wid.AMP_NORMAL.ordinal()];
+				ampEdit = Double.toString(createAmp); ampCaret = ampAnchor = ampEdit.length(); ampEditFocused = false;
 			}
 			case AMP_FIELD -> {
 				ampEditFocused = true;
@@ -6031,7 +6056,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return L;
 	}
 
-	/** Create World screen. Starts below the title. */
 	private static Lay buildCreate(int x0, int w, int top) {
 		final Lay L = new Lay(x0, w, top);
 		L.row(36, custom(Wid.NAME));
@@ -6041,7 +6065,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		L.row(32, btn(Wid.TERRAIN, "3D Terrain: " + (terrain3D ? "ON" : "OFF")));
 		L.gap(6);
 		final Widget[] a = new Widget[3];
-		for (int i = 0; i < 3; i++) a[i] = btn(WIDS[Wid.AMP_NORMAL.ordinal() + i], AMP_NAMES[i], amp == AMPS[i] ? 3f : 1f); // thick border = selected
+		for (int i = 0; i < 3; i++) a[i] = btn(WIDS[Wid.AMP_NORMAL.ordinal() + i], AMP_NAMES[i], createAmp == AMPS[i] ? 3f : 1f); // thick border = selected
 		L.row(30, a);
 		L.row(26, custom(Wid.AMP_FIELD));
 		L.gap(10);
@@ -7093,8 +7117,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		Point framePos = frame.getLocationOnScreen();
 		int centerX = framePos.x + frame.getWidth() / 2;
 		int centerY = framePos.y + frame.getHeight() / 2;
-		yaw += (mousePos.x - centerX) * sensitivity;
-		pitch -= (mousePos.y - centerY) * sensitivity;
+		final int dxp = mousePos.x - centerX, dyp = mousePos.y - centerY;
+		if (dxp == 0 && dyp == 0) return;
+		yaw += dxp * sensitivity;
+		pitch -= dyp * sensitivity;
 		center();
 	}
 
@@ -7471,7 +7497,7 @@ final class GpuTracer {
 	private boolean[] lPresent;
 	private boolean argsDirty = true;
 	private final MemorySegment progMain;
-    private MemorySegment progGen;
+   private MemorySegment progGen;
 
 	// biome lattice (16-block spacing): toroidal cache of noise samples + the camera-relative copy sent to the GPU
 	private long[] tagX = new long[0], tagZ = new long[0];
@@ -7609,8 +7635,7 @@ final class GpuTracer {
 
 	// ---------- paged device storage ----------
 	private static final int MAX_PAGES = 8;
-	private long maxAlloc = 256L << 20;
-	private long globalMem = 2L << 30;
+	private long maxAlloc = 256L << 20, globalMem = 2L << 30;
 	private final long budget;
 	private MemorySegment dummy;
 	private boolean needFull = true;
@@ -8838,7 +8863,7 @@ final class GpuTracer {
 		  const int r = clamp((int)(c.x * 255.0f), 0, 255), g = clamp((int)(c.y * 255.0f), 0, 255), b = clamp((int)(c.z * 255.0f), 0, 255);
 		  return (r << 16) | (g << 8) | b;
 		}
-		
+
 		#define LC_R 15.0f
 		float3 lightSum(float px, float py, float pz, __global const int* ip, __global const long* lp,
 			            __global const long* ltab, __global const int* ltabI, __global const float* lcl) {
@@ -8876,7 +8901,7 @@ final class GpuTracer {
 			if (peak > 1.0f) s *= 1.0f / peak;
 			return s;
 		}
-		
+
 		/* Same sample point rule as Render.blockLightFace: per-texel near, 2/4-block cells far. */
 		float3 blockLightAt(const Hit* h, int sg, __global const int* ip, __global const float* fp, __global const long* lp,
 			                __global const long* ltab, __global const int* ltabI, __global const float* lcl) {
@@ -8898,7 +8923,7 @@ final class GpuTracer {
 			}
 			return lightSum(px, py, pz, ip, lp, ltab, ltabI, lcl);
 		}
-		
+
 		int packLight(float3 c) {
 			const int r = clamp((int)(c.x * 1023.0f + 0.5f), 0, 1023), g = clamp((int)(c.y * 1023.0f + 0.5f), 0, 1023), b = clamp((int)(c.z * 1023.0f + 0.5f), 0, 1023);
 			return r | (g << 10) | (b << 20);
@@ -9243,6 +9268,7 @@ final class Render implements Callable<Void> {
 
 	@Override
 	public Void call() {
+		path.owner = null;
 		if (seenDrop != dropGen) {
 			seenDrop = dropGen;
 			lastBucket = null;
@@ -9280,7 +9306,7 @@ final class Render implements Callable<Void> {
 	}
 
 	/** Main thread only, call while workers are idle. */
-	void beginParticleLight() { ccx = ccy = ccz = Long.MIN_VALUE; cchunk = null; csz = 0; }
+	void beginParticleLight() { ccx = ccy = ccz = Long.MIN_VALUE; cchunk = null; csz = 0; path.owner = null; }
 
 	static final double PARTICLE_RAY_DIST = 64;
 
@@ -9318,6 +9344,8 @@ final class Render implements Callable<Void> {
 		return r << 16 | g << 8 | b;
 	}
 
+	private final Octree.Path path = new Octree.Path();
+
 	private int probe(long bx, long by, long bz) {
 		if (csz > 0
 				&& (bx & -csz) == cox
@@ -9333,7 +9361,7 @@ final class Render implements Callable<Void> {
 		Octree c = cchunk;
 		if (c == World.UNLOADED)
 			return -1;
-		int info = c == null ? 6 << 8 : c.find((int) (bx & MASK), (int) (by & MASK), (int) (bz & MASK));
+		int info = c == null ? 6 << 8 : c.findPath((int) (bx & MASK), (int) (by & MASK), (int) (bz & MASK), path);
 		if (info < 0) { // mixed 2x2x2 cell: remember all 8 voxels
 			cval = c.cells[info & Octree.PMASK];
 			cpk = true;
@@ -10629,6 +10657,36 @@ final class Octree implements Cold {
 			o.shared = true;
 			UNIFORM[i] = o;
 		}
+	}
+
+	static final class Path {
+		final int[] blk = new int[7];
+		int px, py, pz, minL = 99; // 99 = nothing cached
+		Octree owner;
+	}
+
+	int findPath(int x, int y, int z, Path p) {
+		final int[] a = n;
+		final int[] blk = p.blk;
+		int v, lg;
+		if (p.owner == this && p.minL <= 6) {
+			final int d = (x ^ p.px) | (y ^ p.py) | (z ^ p.pz);
+			lg = Math.max(p.minL, 32 - Integer.numberOfLeadingZeros(d)); // smallest cached cube that contains both points
+			v = blk[lg];
+		} else {
+			v = root;
+			lg = 6;
+		}
+		while (v >= 0) {
+			blk[lg] = v;
+			lg--;
+			v = a[v + (((x >> lg) & 1) | (((y >> lg) & 1) << 1) | (((z >> lg) & 1) << 2))];
+		}
+		p.owner = this; p.px = x; p.py = y; p.pz = z;
+		p.minL = lg < 6 ? lg + 1 : 99;
+		if ((v & PBIT) != 0)
+			return v;
+		return lg << 8 | (v & 0xFF);
 	}
 
 	int[] n;
