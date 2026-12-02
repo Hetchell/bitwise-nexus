@@ -7592,7 +7592,6 @@ final class GpuTracer {
 		publishMemory();
 	}
 
-	// GpuTracer: replace the BAND_TARGET_MS and bandPx fields with these
 	private static final double BAND_TARGET_MS = 4;
 	private static final long BAND_START_PX = 8192;
 	private double msPerPx; // worst recent cost per pixel, decays slowly
