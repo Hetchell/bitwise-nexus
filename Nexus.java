@@ -33,7 +33,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static final SplitDecimal worldSpawnX = new SplitDecimal(), worldSpawnY = new SplitDecimal(), worldSpawnZ = new SplitDecimal();
 	static volatile SplitDecimal[] hudPos = { new SplitDecimal(), new SplitDecimal(), new SplitDecimal() }; // EDT-safe snapshot
 	static double velX, velY, velZ, yaw = 0.5, pitch = -0.2, fov = 90, focal = 160, sinYaw, sinPitch, cosYaw, cosPitch, amp = 1, flight = 0.1, sensitivity = Math.PI / 1800;
-	volatile static boolean vSync = true, caves = true, terrain3D = true, degrees, lock, focus, inside, update = true, sprint, fly, fill, display = true, classic = true, xor, sprintRequest, showFPS = true, showXYZ = true, showRot = true, showCyan = true, showMagenta = true, showExtra = true, freezeTime = false;
+	volatile static boolean vSync = true, caves = true, terrain3D = true, degrees, lock, focus, inside, update = true, sprint, fly, fill, display = true, classic = true, xor, sprintRequest, freezeTime = false;
 	static volatile boolean mouseLookArmed = false, worldLoading = false;
 	static volatile int mouseButtonsDown = 0;
 	static long worldLoadReadyAt = 0L;
@@ -63,7 +63,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	record GenJob(long cx, long cy, long cz, Pos3 key, Future<Octree> future, boolean features, boolean cached, int epoch) {}
 	static final double[] PERLIN = new double[perlinRes + 1];
 	static volatile byte[] hotbar = new byte[]{};
-	public static String VERSION = "2.6-beta.4";
+	public static String VERSION = "2.6-beta.5";
 	volatile static String hoveredType;
 	static final double[] light = new double[3], sunColor = new double[3], ambColor = new double[3], skyColor = new double[3];
 	static final double[] SUN_LOW = { 1, 0.5, 0 }, SUN_DAY = { 1, 1, 1 }, SUN_NIGHT = { 0.3, 0.3, 0.5 };
@@ -91,7 +91,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static volatile int settingsPage = 0; // 0 = General, 1 = Player / Render, 2 = World
 	static volatile boolean hideEverything = false, guiEnabled = false, controlsUIEnabled = false;
 	static volatile boolean musicEnabled = true;
-	static volatile double soundVolume = 1.0, musicVolume = 0.8;
+	static volatile double soundVolume = 1.0, musicVolume = 0.7;
 	static volatile boolean menuSliderDragging = false;
 	static volatile int menuSliderTarget = -1; // 0 flight, 1 render distance, 2 sensitivity, 3 sound volume, 4 music volume
 	static volatile String rgbEdit = "";
@@ -125,7 +125,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	/** A teleport longer than this many render radii drops and reloads every chunk. 0 = reload on every teleport. */
 	static double TELEPORT_RELOAD_RADII = 1.0;
 	/** Shadow sub-cells per block (16 = one per texel). 0 = exact per-pixel shadow rays, no cache. */
-	static int SHADOW_GRID = 8;
+	static int SHADOW_GRID = 16;
 	/** Sun direction used for shadow rays is refreshed this often (ticks, 100/s). 0 = every frame (exact, but no cross-frame reuse). */
 	static int SHADOW_REFRESH_TICKS = 10;
 	/** Shadow cells coarsen with distance until they are about this fraction of a rendered pixel. 0 = off. Higher = coarser/faster. */
@@ -196,6 +196,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static volatile long userTopY = Long.MAX_VALUE;     // highest (smallest y) block the player may have placed
 	static final Semaphore finished = new Semaphore(0);
 	private final Object paintLock = new Object();
+	static volatile boolean minimized;
 	private static final ThreadLocal<byte[]> SAVE_DENSE = ThreadLocal.withInitial(() -> new byte[VOL]);
 	private static final ThreadLocal<byte[]> SAVE_ENC = ThreadLocal.withInitial(() -> new byte[VOL * 2 + 16]);
 	static final byte[][] PAGES = {
@@ -567,14 +568,12 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 	}
 
-	/** Cold-storage chunk: either a live Octree or RLE bytes read from a file. Replaces the old `Object`. */
 	sealed interface Cold permits Octree, Raw {}
 
 	record Raw(byte[] bytes) implements Cold {
 		static final Raw EMPTY = new Raw(new byte[0]);
 	}
 
-	/** Primitive growable list: replaces LinkedHashSet<Long> (a boxed Long + entry per element). */
 	static final class LongList {
 		private long[] a = new long[8];
 		private int n;
@@ -593,6 +592,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		frame.setSize(width, height);
 		frame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
 		frame.addWindowListener(new WindowAdapter() { @Override public void windowClosing(WindowEvent e) { if (persistentStorage && activeSaveFile != null) { saveRequested = true; requestedSaveFile = activeSaveFile; } Nexus.saveOnShutdown(); frame.dispose(); System.exit(0); } });
+		frame.addWindowStateListener(e -> minimized = (e.getNewState() & Frame.ICONIFIED) != 0);
 		frame.setLocationRelativeTo(null);
 		hidden = frame.getToolkit().createCustomCursor(new BufferedImage(1, 1, 2), new Point(), null);
 		frame.setCursor(Cursor.getDefaultCursor());
@@ -911,12 +911,38 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		};
 	}
 
-	static final ExecutorService savePool = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("nexus-save").daemon().priority(Thread.MIN_PRIORITY + 1).factory());
+	static final int CUBE_LOAD_DIST = 384;
+	static boolean cubeLoad() { return dist <= CUBE_LOAD_DIST; }
 
-	/** Overflow-safe "inside the sphere of radius r" for raw 64-bit differences. */
+	/** True if the offset is OUTSIDE the loaded region: a cube at small render distances, a sphere otherwise. */
 	static boolean within(long dx, long dy, long dz, long r) {
 		if (dx > r || dx < -r || dy > r || dy < -r || dz > r || dz < -r) return true;
-		return dx * dx + dy * dy + dz * dz > r * r;
+		return !cubeLoad() && dx * dx + dy * dy + dz * dz > r * r;
+	}
+
+	private static boolean loadOrderCube;
+
+	/** Chunk offsets nearest first, packed as three biased bytes. cube = all of [-r, r]^3 instead of the sphere. */
+	private static int[] loadOrder(int r, boolean cube) {
+		if (r == loadOrderR && cube == loadOrderCube)
+			return loadOrder;
+		int side = 2 * r + 1;
+		long[] tmp = new long[side * side * side];
+		int c = 0;
+		for (int dx = -r; dx <= r; dx++)
+			for (int dy = -r; dy <= r; dy++)
+				for (int dz = -r; dz <= r; dz++) {
+					int d2 = dx * dx + dy * dy + dz * dz;
+					if (!cube && d2 > r * r)
+						continue;
+					tmp[c++] = (long) d2 << 24 | ((dx + 128) | (dy + 128) << 8 | (dz + 128) << 16);
+				}
+		Arrays.sort(tmp, 0, c);
+		int[] o = new int[c];
+		for (int i = 0; i < c; i++)
+			o[i] = (int) (tmp[i] & 0xFFFFFF);
+		loadOrderR = r; loadOrderCube = cube;
+		return loadOrder = o;
 	}
 
 	static boolean wantedAt(long nx, long ny, long nz, long pcx, long pcy, long pcz, int er, boolean cull, long bottom) {
@@ -1211,6 +1237,17 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			{ "Random Bytebeat Loop Song", "HypernovaHeathen", "48000", "1" }
 	};
 
+	static final int MUSIC_RATE_MIN = 1000, MUSIC_RATE_MAX = 100000, MUSIC_LEN_MIN = 10, MUSIC_LEN_MAX = 600;
+	static final int MUSIC_MAX_SAMPLES = 24_000_000;
+	static final Object MUSIC_LOCK = new Object();
+	static final int[] musicRates = new int[BYTEBEAT.length]; // 0 = use the track's built-in rate
+	static volatile String musicDefaultName = FIRST_TRACK, musicState = "Idle", musicNote = "";
+	static volatile int musicSeconds = BB_MAX_SECONDS, musicSelected, musicRequest = -1, musicSeq;
+	static volatile boolean musicPaused, musicStopped, musicUi;
+	static String[] musicFields = { "", "" };
+	static int musicFocus, musicCaret, musicAnchor, musicFieldsFor = -1;
+	static final int MUSIC_W = 520, MUSIC_H = 300;
+
 	static final class MusicVoice {
 		final short[] samples;
 		final int rate, loopSamples, fadeIn, fadeOut, extraLoop;
@@ -1247,11 +1284,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static final ArrayList<Integer> bagRegular = new ArrayList<>(), bagRare = new ArrayList<>();
 	static int lastTrack = -1;
 
-	static int trackIndex() {
-		for (int i = 0; i < BYTEBEAT.length; i++) if (BYTEBEAT[i][0].equals(Nexus.FIRST_TRACK)) return i;
-		return 0;
-	}
-
 	/** Shuffle bag: every track plays once before any repeats, and never twice in a row. */
 	static void refill(ArrayList<Integer> bag, boolean rare, int exclude) {
 		for (int i = 0; i < BYTEBEAT.length; i++)
@@ -1266,32 +1298,79 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return bag.isEmpty() ? -1 : bag.removeLast();
 	}
 
+	static int trackNamed(String n) {
+		for (int i = 0; i < BYTEBEAT.length; i++) if (BYTEBEAT[i][0].equals(n)) return i;
+		return -1;
+	}
+
+	static int trackIndex() { final int i = trackNamed(musicDefaultName); return Math.max(i, 0); }
+	static int clampRate(int r) { return Math.clamp(r, MUSIC_RATE_MIN, MUSIC_RATE_MAX); }
+	static int musicRate(int i) { return musicRates[i] > 0 ? musicRates[i] : Integer.parseInt(BYTEBEAT[i][2]); }
+	static int musicSampleCount(int rate) { return (int) Math.min((long) rate * musicSeconds, MUSIC_MAX_SAMPLES); }
+	static String mmss(long s) { return (s / 60) + ":" + String.format(Locale.ROOT, "%02d", s % 60); }
+
+	/** Shuffle bag, never the same track twice in a row (also after a manual pick). */
 	static int nextTrack() {
 		int pick = -1;
 		if (lastTrack < 0) { pick = trackIndex(); refill(bagRegular, false, pick); }
 		else if (RND.nextDouble() < RARE_CHANCE) pick = draw(bagRare, true);
-		if (pick < 0) pick = draw(bagRegular, false);
+		for (int tries = 0; (pick < 0 || pick == lastTrack) && tries < 4; tries++) pick = draw(bagRegular, false);
 		return lastTrack = pick;
 	}
+
+	/** Start track idx now (cancels whatever is rendering or playing). */
+	static void musicPlay(int idx) {
+		synchronized (MUSIC_LOCK) {
+			musicSelected = musicRequest = Math.floorMod(idx, BYTEBEAT.length);
+			musicSeq++;
+			musicStopped = false; musicPaused = false;
+			musicVoice = null;
+		}
+	}
+
+	static void musicStop() {
+		synchronized (MUSIC_LOCK) { musicRequest = -1; musicSeq++; musicStopped = true; musicPaused = false; musicVoice = null; }
+		musicState = "Stopped";
+	}
+
+	static void musicTogglePause() {
+		if (musicStopped) { musicPlay(musicSelected); return; }
+		if (musicVoice != null) musicPaused = !musicPaused;
+	}
+
+	static void musicStep(int d) { musicPlay(musicSelected + d); }
 
 	static void musicLoop() {
 		long nextStart = System.currentTimeMillis() + 60_000L;
 		while (true) {
 			try {
-				if (!musicEnabled) { musicVoice = null; Thread.sleep(1000); continue; }
-				final String[] track = BYTEBEAT[nextTrack()];
-				final int rate = Integer.parseInt(track[2]);
-				short[] samples = renderBytebeat(track, rate);          // slow and gentle, during the quiet gap
-				long wait;
-				while ((wait = nextStart - System.currentTimeMillis()) > 0 && musicEnabled)
-					Thread.sleep(Math.min(wait, 250));
-				if (!musicEnabled) continue;
-				musicVoice = new MusicVoice(samples, samples.length, rate);
-				samples = null;                                         // don't keep a second 16 MB reference alive
+				if (!musicEnabled) { musicVoice = null; musicState = "Music is off"; Thread.sleep(500); continue; }
+				final int seq, req; final boolean stopped;
+				synchronized (MUSIC_LOCK) { seq = musicSeq; req = musicRequest; musicRequest = -1; stopped = musicStopped; }
+				final boolean manual = req >= 0;
+				if (!manual && stopped) { musicState = "Stopped"; Thread.sleep(100); continue; }
+				final int idx;
+				if (manual) { idx = req; lastTrack = idx; } else idx = nextTrack();
+				musicSelected = idx;
+				final String[] track = BYTEBEAT[idx];
+				final int rate = musicRate(idx);
+				musicState = manual ? "Rendering..." : "Preparing next track...";
+				final short[] samples = renderBytebeat(track, musicSampleCount(rate), seq, !manual);
+				if (samples == null) continue;                       // cancelled by a newer request
+				if (!manual) {                                       // natural advance keeps the quiet gap
+					musicState = "Next track starts soon";
+					long wait;
+					while ((wait = nextStart - System.currentTimeMillis()) > 0 && musicEnabled && seq == musicSeq)
+						Thread.sleep(Math.min(wait, 250));
+					if (!musicEnabled || seq != musicSeq) continue;
+				}
+				final MusicVoice mv = new MusicVoice(samples, samples.length, rate);
+				synchronized (MUSIC_LOCK) { if (seq != musicSeq) continue; musicVoice = mv; musicPaused = false; }
 				say("Now playing: " + track[0] + " by " + track[1]);
-				while (musicVoice != null && !musicVoice.finished() && musicEnabled) Thread.sleep(100);
-				musicVoice = null;
-				nextStart = System.currentTimeMillis() + 60_000L;
+				musicState = "Playing";
+				while (musicVoice == mv && !mv.finished() && musicEnabled && seq == musicSeq) Thread.sleep(100);
+				if (musicVoice == mv) musicVoice = null;
+				if (seq == musicSeq && musicEnabled) nextStart = System.currentTimeMillis() + 60_000L;
 			} catch (InterruptedException _) {
 				Thread.currentThread().interrupt(); return;
 			} catch (Throwable e) {
@@ -1302,20 +1381,20 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 	}
 
+	static short[] renderBytebeat(String[] track, int count, int seq, boolean throttle) {
+		bbMark = 0;
+		return renderBytebeatJava(track[0], count, seq, throttle);
+	}
+
 	private static long bbMark;
 
-	static void bbThrottle() {
+	static void bbThrottle(int factor) {
 		final long now = System.nanoTime();
-		if (bbMark != 0) LockSupport.parkNanos(Math.min((now - bbMark) * 2, 50_000_000L));
+		if (bbMark != 0) LockSupport.parkNanos(Math.min((now - bbMark) * factor, 50_000_000L));
 		bbMark = System.nanoTime();
 	}
 
-	static short[] renderBytebeat(String[] track, int rate) {
-		bbMark = 0;
-		return renderBytebeatJava(track[0], rate * BB_MAX_SECONDS);
-	}
-
-	static short[] renderBytebeatJava(String name, int count) {
+	static short[] renderBytebeatJava(String name, int count, int seq, boolean throttle) {
 		short[] out = new short[count];
 		final boolean needsDelay = "qai".equals(name), needsRev = "Useless1".equals(name);
 		final double[] rev = needsRev ? new double[12288] : null;
@@ -1334,10 +1413,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				double noise = RND.nextDouble() * ((-ti >> 7) & 63);
 				v = (x0 / 4.0 + x1 / 4.0 + x2 / 8.0 + x3 / 8.0 + noise + 32.0 * Math.sin(3.0 * Math.sqrt(ti % 16384L))) / 3.0 + 64.0;
 			} else if ("Useless1".equals(name)) {
-				final int[] notes = USELESS_NOTES;
-				String melody="12132210", scale="34567777";
+                String melody="12132210", scale="34567777";
 				int ni=((int) (double) i >> 13) & 31;
-				double pitch = (double) i * 3.5 * Math.pow(2.0, notes[ni] / 12.0);
+				double pitch = (double) i * 3.5 * Math.pow(2.0, USELESS_NOTES[ni] / 12.0);
 				int mi = ((int)(pitch / 32.0)) & 7;
 				int si = (((int) (double) i >> 10) & 7);
 				double r = (melody.charAt(mi) - '0') / (double)(scale.charAt(si) - '0');
@@ -1408,7 +1486,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 				v = ch;
 			}
-			if ((i & 0x7FFF) == 0x7FFF) bbThrottle();
+			if ((i & 0x7FFF) == 0x7FFF) { if (seq != musicSeq || !musicEnabled) return null; bbThrottle(throttle ? 2 : 1); }
 			out[i]=(short)Math.round(normalizeBytebeat(v)*32767f);
 		}
 		return out;
@@ -1514,7 +1592,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 					}
 				}
 				MusicVoice mv = musicVoice;
-				if (mv != null && musicEnabled) {
+				if (mv != null && musicEnabled && !musicPaused) {
 					for (int i = 0; i < 512; i++) {
 						long p = mv.position;
 						double sourcePos = p * (double) mv.rate / RATE;
@@ -1642,6 +1720,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				if (paused || dialogOpen) {
 					// Keep menus/dialogs responsive while suspending simulation.
 					sigValid = false;
+					if (musicUi) repaint();
 					try { Thread.sleep(80); } catch (InterruptedException _) { Thread.currentThread().interrupt(); }
 					continue;
 				}
@@ -1823,8 +1902,17 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 					final int eq = line.indexOf('=');
 					if (eq < 0) continue;
 					final String k = line.substring(0, eq).strip().toLowerCase(Locale.ROOT), v = line.substring(eq + 1).strip();
-					if (k.equals("selected")) selected = v;
-					else if (k.equals("bg")) { final Background b = parseBackground(v); if (b != null) list.add(b); }
+					switch (k) {
+						case "selected" -> selected = v;
+						case "bg" -> { final Background b = parseBackground(v); if (b != null) list.add(b); }
+						case "default_track" -> musicDefaultName = v;
+						case "track_length" -> { try { musicSeconds = Math.clamp(Integer.parseInt(v), MUSIC_LEN_MIN, MUSIC_LEN_MAX); } catch (NumberFormatException _) { } }
+						case "rate" -> {
+							final int bar = v.lastIndexOf('|'), ti = bar > 0 ? trackNamed(v.substring(0, bar).strip()) : -1;
+							if (ti >= 0) try { musicRates[ti] = clampRate(Integer.parseInt(v.substring(bar + 1).strip())); } catch (NumberFormatException _) { }
+						}
+						default -> { }
+					}
 				}
 			} catch (IOException e) { System.err.println("Could not read settings.txt: " + e); }
 		}
@@ -1833,6 +1921,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		for (int i = 0; i < list.size(); i++) if (list.get(i).name().equalsIgnoreCase(selected)) idx = i;
 		backgrounds = List.copyOf(list);
 		backgroundIndex = idx;
+		if (trackNamed(musicDefaultName) < 0) musicDefaultName = FIRST_TRACK;
+		musicSelected = trackIndex();
 		if (!existed) saveSettings();
 	}
 
@@ -1844,6 +1934,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			sb.append("# bg=<name>|<x>|<y>|<z>|<yaw>|<pitch>|<render distance>|<amplitude>\n");
 			sb.append("selected=").append(currentBackground().name()).append('\n');
 			for (Background b : backgrounds) sb.append("bg=").append(formatBackground(b)).append('\n');
+			sb.append("# Bytebeat player: default track, track length in seconds, per-track sample rate overrides\n");
+			sb.append("default_track=").append(musicDefaultName).append('\n');
+			sb.append("track_length=").append(musicSeconds).append('\n');
+			for (int i = 0; i < BYTEBEAT.length; i++)
+				if (musicRates[i] > 0) sb.append("rate=").append(BYTEBEAT[i][0].replace('|', '/')).append('|').append(musicRates[i]).append('\n');
 			Files.writeString(settingsFile(), sb);
 		} catch (IOException e) { say("Could not save settings.txt: " + e.getMessage()); }
 	}
@@ -1876,11 +1971,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static boolean computeIdle() {
 		long now = System.currentTimeMillis();
 		if (mouseButtonsDown > 0) activity = now;
-		if (mainMenu) {
-			activity = now;
-			return false;
-		}
-		return now - activity > 15000;
+		if (mainMenu) { activity = now; return minimized; }
+		return minimized || now - activity > 15000;
 	}
 
 	private void takeScreenshot() {
@@ -1916,19 +2008,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if ((survival || !xor) && fire(KeyEvent.VK_E, 200)) page = (page + 1) % pageCount();
 		if ((survival || !xor) && fire(KeyEvent.VK_Q, 200)) page = (page + pageCount() - 1) % pageCount();
 
-		boolean f5 = key(KeyEvent.VK_F5);
-		if (f5) {
-			if (fire(KeyEvent.VK_1, 200)) showFPS = !showFPS;
-			if (fire(KeyEvent.VK_2, 200)) showXYZ = !showXYZ;
-			if (fire(KeyEvent.VK_3, 200)) showRot = !showRot;
-			if (fire(KeyEvent.VK_4, 200)) showCyan = !showCyan;
-			if (fire(KeyEvent.VK_5, 200)) showMagenta = !showMagenta;
-			if (fire(KeyEvent.VK_6, 200)) showExtra = !showExtra;
-		} else {
-			byte[] hb = hotbar;
-			for (int i = 0; i < hb.length; i++) {
-				if (key(KeyEvent.VK_1 + i)) { heldBlock = (byte) i; break; }
-			}
+		byte[] hb = hotbar;
+		for (byte i = 0; i < hb.length; i++) {
+			if (key(KeyEvent.VK_1 + i)) { heldBlock = i; break; }
 		}
 
 		if (fire(KeyEvent.VK_F6, 200)) vSync = !vSync;
@@ -1938,7 +2020,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (fire(KeyEvent.VK_F8, 500)) executeFill();
 		if (fire(KeyEvent.VK_F9, 150) && fire(KeyEvent.VK_0, 150)) toggleGamemode();
 		if (fire(KeyEvent.VK_F12, 300)) { gpuEnabled = !gpuEnabled; if (gpuEnabled) GpuTracer.retry(); say("GPU renderer " + (gpuEnabled ? "enabled" : "disabled")); }
-		if (key(KeyEvent.VK_U)) showFPS = showXYZ = showRot = showCyan = showMagenta = showExtra = true;
 		if (!survival && fire(KeyEvent.VK_F, 200)) fly = !fly;
 		if (key(KeyEvent.VK_G)) outline();
 		if (!survival && fire(KeyEvent.VK_N, 250)) {
@@ -2005,11 +2086,15 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			Render.shadowProvisional = false;
 			shadowRetry = true;
 		}
-		// Retry at most once per stream version: if nothing new loaded, a retry cannot improve the result.
 		if (shadowRetry && jobs.isEmpty() && featureQueue.isEmpty() && streamVer != shadowRetryStream) {
 			shadowRetry = false;
 			shadowRetryStream = streamVer;
 			worldVer++;
+			sigValid = false;
+			return false;
+		}
+		// Catch-up: the render caches only learn about streaming changes inside prepare(), throttled to 500 ms.
+		if (Render.effStream != streamVer && System.currentTimeMillis() - Render.lastStreamTick >= 500) {
 			sigValid = false;
 			return false;
 		}
@@ -2085,7 +2170,18 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				velY -= flight;
 		}
 
-		byte below = getBlock(blockAt(x, 0), blockAt(y, 1.5), blockAt(z, 0));
+		long by = blockAt(y, 1.5);
+		long centerX = blockAt(x, 0);
+		long centerZ = blockAt(z, 0);
+		byte below = getBlock(centerX, by, centerZ);
+		if (below == AIR) {
+			for (int dx = -1; dx <= 1 && below == AIR; dx++) {
+				for (int dz = -1; dz <= 1 && below == AIR; dz++) {
+					byte candidate = getBlock(blockAt(x, dx * 0.3), by, blockAt(z, dz * 0.3));
+					if (candidate != AIR) below = candidate;
+				}
+			}
+		}
 		if (below == TOPAZ && velY <= 0)
 			velY = -0.2;
 		if (below == ICE) {
@@ -2176,12 +2272,39 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return saved == null ? generate(cx, cy, cz) : restore(saved);
 	}
 
+	/** First y (top-down) where the density field is solid. Step grows with the range, so cost stays bounded at any amplitude. */
+	static long solidTop3D(long bx, long bz) {
+		final double half = 0.5 * TK * Math.abs(amp) * TDIV;
+		final double lift = mountainLift(bx, bz), plains = plainsAt(bx, bz);
+		final long lo = (long) Math.floor(TBASE - half - lift) - 1, hi = (long) Math.ceil(TBASE + half) + 1;
+		final long step = Math.clamp((hi - lo) / 16384, 4L, 4096L);
+		for (long yy = lo; yy <= hi; yy += step)
+			if (density(bx, yy, bz, plains, lift) > 0) {
+				for (long f = Math.max(lo, yy - step + 1); f < yy; f++)   // refine the bracket at 1-block resolution
+					if (density(bx, f, bz, plains, lift) > 0) return f;
+				return yy;
+			}
+		return hi;
+	}
+
+	/** A y at or just above the highest block this column can contain (terrain, mountains, pyramids). */
+	private static long groundHint(long bx, long bz) {
+		long h = terrain3D ? solidTop3D(bx, bz) : terrainHeight(bx, bz);
+		final PyramidSite p = pyramidSite(Math.floorDiv(bx, (long) PYR_CELL), Math.floorDiv(bz, (long) PYR_CELL));
+		if (p != null) {
+			final long d = Math.max(Math.abs(bx - p.ax()), Math.abs(bz - p.az()));
+			if (d <= PYR_H - 1) h = Math.min(h, p.baseY() - (PYR_H - 1 - d));
+		}
+		return h;
+	}
+
 	static void groundY(long bx, long bz) {
 		final long cx = Math.floorDiv(bx, SIZE), cz = Math.floorDiv(bz, SIZE);
-		final long first = Math.floorDiv(topBound(), SIZE);
-		final long last = Math.floorDiv(surfaceBottom() - 1, SIZE);
 		final int lx = (int) (bx & MASK), lz = (int) (bz & MASK);
-		for (long cy = first; cy <= last; cy++) {
+		final long hint = groundHint(bx, bz);
+		final long first = Math.max(Math.floorDiv(topBound(), SIZE), Math.floorDiv(hint - 16, (long) SIZE));
+		final long end = Math.min(Math.floorDiv(surfaceBottom() - 1, SIZE), first + 128);
+		for (long cy = first; cy <= end; cy++) {
 			final Octree c = columnChunk(cx, cy, cz);
 			if (c == null) continue;
 			final long base = cy * SIZE;
@@ -2199,7 +2322,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 			}
 		}
-		Nexus.y.setValue(surfaceBottom() - 1.54);
+		Nexus.y.setValue(Math.min(hint, surfaceBottom() - 1) - 1.54);
+	}
+
+	static double estimateGround(long bx, long bz) {
+		return (terrain3D ? solidTop3D(bx, bz) : terrainHeight(bx, bz)) - 1.54;
 	}
 
 	/** Puts the camera at the title-screen view before the first frame. No ground search, no spawn column generation. */
@@ -2225,31 +2352,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		needGround = true;
 		chunkDirty = true;
 		worldSpawnX.set(x); worldSpawnY.set(y); worldSpawnZ.set(z);
-	}
-
-	static double estimateGround(long bx, long bz) {
-		if (terrain3D) {
-			double half = 0.5 * TK * Math.abs(amp) * TDIV;
-			double lift = mountainLift(bx, bz), plains = plainsAt(bx, bz);
-			double lo = Math.floor(TBASE - half - lift) - 1, hi = Math.ceil(TBASE + half) + 1;
-			final int N = 4096;
-			double prev = lo;
-			for (int i = 0; i <= N; i++) {
-				double yy = lo + (hi - lo) * i / N;
-				if (density(bx, yy, bz, plains, lift) > 0) {
-					double a = prev, b = yy;
-					for (int k = 0; k < 64 && b - a > 1; k++) {
-						double m = Math.floor(a + (b - a) / 2);
-						if (m <= a) break;
-						if (density(bx, m, bz, plains, lift) > 0) b = m; else a = m;
-					}
-					return b - 1.54;
-				}
-				prev = yy;
-			}
-			return TBASE - 1.54;
-		}
-		return terrainHeight(bx, bz) - 1.54;
 	}
 
 	static long terrainHeight(long wx, long wz) {
@@ -2382,29 +2484,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	private static void cleanupOldChunks() { cleanupOldChunks(false); }
 
-	/** Chunk offsets inside the load sphere, nearest first, packed as three biased bytes. */
-	private static int[] loadOrder(int r) {
-		if (r == loadOrderR)
-			return loadOrder;
-		int side = 2 * r + 1;
-		long[] tmp = new long[side * side * side];
-		int c = 0;
-		for (int dx = -r; dx <= r; dx++)
-			for (int dy = -r; dy <= r; dy++)
-				for (int dz = -r; dz <= r; dz++) {
-					int d2 = dx * dx + dy * dy + dz * dz;
-					if (d2 > r * r)
-						continue;
-					tmp[c++] = (long) d2 << 24 | ((dx + 128) | (dy + 128) << 8 | (dz + 128) << 16);
-				}
-		Arrays.sort(tmp, 0, c);
-		int[] o = new int[c];
-		for (int i = 0; i < c; i++)
-			o[i] = (int) (tmp[i] & 0xFFFFFF);
-		loadOrderR = r;
-		return loadOrder = o;
-	}
-
 	/** Moves the n smallest of a[0..m) to a[0..n), sorted ascending. */
 	static void selectSmallest(long[] a, int m, int n) {
 		if (n >= m) { Arrays.sort(a, 0, m); return; }
@@ -2421,7 +2500,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	}
 
 	static int loadResume, lastRing = -1, lastEpochSeen = -1;
-	static boolean lastCull;
+	static boolean lastCull, lastCube;
 
 	private static void ensureChunks() {
 		runFeatureQueue();
@@ -2431,14 +2510,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 		final long cx = chunkOf(x), cy = chunkOf(y), cz = chunkOf(z);
 		final int er = effectiveRadius();
-		final boolean cull = caveMix < DEEP_CULL_MIX;
+		final boolean cube = cubeLoad(), cull = caveMix < DEEP_CULL_MIX;
 		final boolean sameView = cx == lcx && cy == lcy && cz == lcz && er == lastLoadRadius && cull == lastCull
-				&& world.w == lastRing && world.epoch == lastEpochSeen;
+				&& world.w == lastRing && world.epoch == lastEpochSeen && cube == lastCube;
 		if (!chunkDirty && sameView) return;
 		chunkDirty = false;
-		lcx = cx; lcy = cy; lcz = cz; lastLoadRadius = er; lastCull = cull; lastRing = world.w; lastEpochSeen = world.epoch;
+		lcx = cx; lcy = cy; lcz = cz; lastLoadRadius = er; lastCube = cube; lastCull = cull; lastRing = world.w; lastEpochSeen = world.epoch;
 
-		final int[] order = loadOrder(er);
+		final int[] order = loadOrder(er, cube);
 		if (CAND.length < order.length) CAND = new long[order.length];
 		final long[] cand = CAND;
 		final double fx = cosPitch * sinYaw, fy = -sinPitch, fz = cosPitch * cosYaw;
@@ -2823,11 +2902,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return AIR; // crosses a (ragged) boundary: do it voxel by voxel
 	}
 
-	// Cave biomes (moss already existed; the other three are new)
 	static final int CB_NONE = 0, CB_MOSS = 1, CB_SNOW = 2, CB_OBSIDIAN = 3, CB_CRYSTAL = 4, CB_BASALT = 5;
 	private static final int[] CB_ORDER = { CB_CRYSTAL, CB_OBSIDIAN, CB_BASALT, CB_SNOW, CB_MOSS }; // priority
 	private static final byte[] CB_BLOCK = { AIR, MOSS, SNOW, OBSIDIAN, ASH, BASALT };
-	static final double BASIN_MAX_Y = 700, CRYSTAL_MAX_Y = 5000, OBSIDIAN_MAX_Y = 10000, BASALT_MAX_Y = 20000;
+	static final double BASIN_MAX_Y = 800, CRYSTAL_MAX_Y = 5000, OBSIDIAN_MAX_Y = 10000, BASALT_MAX_Y = 20000;
 
 	private static double mossBand(double y) {
 		return smoothstep(MOSS_Y0, MOSS_Y1, y) * (1 - smoothstep(MOSS_Y2, MOSS_Y3, y));
@@ -2873,12 +2951,12 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	/** Same value as zoneWeight(), but the "is this cell in the magma layer" test is supplied (it only depends on the column). */
 	private static double zoneWeightCell(int biome, double wx, double cy, double wz, boolean magmaLayer) {
-		switch (biome) {
-			case CB_OBSIDIAN: return magmaLayer && cy <= OBSIDIAN_MAX_Y ? hardNoise(wx, cy, wz, 0x4F, 80.0, 0.78) : 0;
-			case CB_CRYSTAL:  return magmaLayer && cy <= CRYSTAL_MAX_Y ? hardNoise(wx, cy, wz, 0x50, 135.0, 0.76) : 0;
-			case CB_BASALT:   return magmaLayer && cy <= BASALT_MAX_Y ? hardNoise(wx, cy, wz, 0x51, 96.0, 0.84) : 0;
-			default: return zoneWeight(biome, wx, cy, wz);
-		}
+        return switch (biome) {
+            case CB_OBSIDIAN -> magmaLayer && cy <= OBSIDIAN_MAX_Y ? hardNoise(wx, cy, wz, 0x4F, 80.0, 0.78) : 0;
+            case CB_CRYSTAL -> magmaLayer && cy <= CRYSTAL_MAX_Y ? hardNoise(wx, cy, wz, 0x50, 135.0, 0.76) : 0;
+            case CB_BASALT -> magmaLayer && cy <= BASALT_MAX_Y ? hardNoise(wx, cy, wz, 0x51, 96.0, 0.84) : 0;
+            default -> zoneWeight(biome, wx, cy, wz);
+        };
 	}
 
 	/** Fog biome weight sampled at voxel centres, not the coarser cave-carving grid.
@@ -3945,6 +4023,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return h != null && h.x() == cx && h.y() == cy && h.z() == cz;
 	}
 
+	static volatile int editVer;
+
 	static void setBlock(long x, long y, long z, byte block) {
 		final long cx = x >> SHIFT, cy = y >> SHIFT, cz = z >> SHIFT;
 		if (generating && !isHome(cx, cy, cz)) { defer(cx, cy, cz, x, y, z, block); return; }
@@ -3964,7 +4044,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (emits(prev) || emits(block)) lightVer++;
 		world.dirty[s] = true;
 		if (generating) streamVer++;
-		else { worldVer++; world.user[s] = true; }
+		else { worldVer++; editVer++; world.user[s] = true; }
 		if (block != AIR && y < userTopY) userTopY = y;
 		if (c.isEmpty()) world.data[s] = null;
 	}
@@ -4774,8 +4854,13 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	}
 
 	private static final Map<Long, Font> FONTS = new ConcurrentHashMap<>();
+	private static final Font[][] FONT_CACHE = new Font[4][256];
 	static Font pal(int style, int size) {
-		return FONTS.computeIfAbsent(((long) style << 32) | size, _ -> new Font("Palatino Linotype", style, size));
+		if (style < 0 || style > 3 || size < 0 || size >= 256)
+			return FONTS.computeIfAbsent(((long) style << 32) | size, _ -> new Font("Palatino Linotype", style, size));
+		Font f = FONT_CACHE[style][size];
+		if (f == null) FONT_CACHE[style][size] = f = new Font("Palatino Linotype", style, size);
+		return f;
 	}
 
 	private static long ramStamp;
@@ -4881,65 +4966,48 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		g2d.setFont(guiFont);
 		drawMessage(g2d, sc);
 		if (option == 0 && guiEnabled) {
-			if (showFPS) {
-				g2d.setColor(Color.red);
-				if (vSync) {
-					ln(g2d, fps + " FPS (VSync)");
-				} else {
-					ln(g2d, fps + " FPS");
-				}
+			g2d.setColor(Color.red);
+			if (vSync) {
+				ln(g2d, fps + " FPS (VSync)");
+			} else {
+				ln(g2d, fps + " FPS");
 			}
-			if (showXYZ) {
-				SplitDecimal[] p = hudPos;
-				g2d.setColor(Color.yellow);
-				ln(g2d, "X: " + SplitDecimal.fmt3(p[0], false));
-				ln(g2d, "Y: " + SplitDecimal.fmt3(p[1], true));
-				ln(g2d, "Z: " + SplitDecimal.fmt3(p[2], false));
+			SplitDecimal[] p = hudPos;
+			g2d.setColor(Color.yellow);
+			ln(g2d, "X: " + SplitDecimal.fmt3(p[0], false));
+			ln(g2d, "Y: " + SplitDecimal.fmt3(p[1], true));
+			ln(g2d, "Z: " + SplitDecimal.fmt3(p[2], false));
+			long fx = floorOf(p[0]), fy = -floorOf(p[1]), fz = floorOf(p[2]);
+			g2d.setColor(Color.green);
+			ln(g2d, "Chunk: (" + (fx >> SHIFT) + ", " + (fy >> SHIFT) + ", " + (fz >> SHIFT) + ")");
+			ln(g2d, "Index: (" + (fx & MASK) + ", " + (fy & MASK) + ", " + (fz & MASK) + ")");
+			if (degrees)
+				ln(g2d, "Rotation: (" + format(yaw * (180 / Math.PI), FMT1) + ", " + format(pitch * (180 / Math.PI), FMT1) + ")");
+			else
+				ln(g2d, "Rotation: (" + format(yaw, FMT3) + ", " + format(pitch, FMT3) + ")");
+			g2d.setColor(Color.cyan);
+			ln(g2d, "Time: " + time);
+			ln(g2d, "Render Distance: " + dist + " (" + radius + ")");
+			g2d.setColor(Color.magenta);
+			ln(g2d, "Window Size: " + width + "x" + height + " (" + resX + "x" + resY + ", 1/" + (1 << 2 * (3 - detail)) + ")");
+			String mode = classic && xor ? "Retro" : xor ? "Bitwise" : classic ? "Classic" : "Complex";
+			ln(g2d, "Render Mode: " + mode);
+			g2d.setColor(Color.white);
+			ln(g2d, "Hotbar Page: " + (page + 1) + "/" + pageCount() + " (particles: " + Particles.count + ")");
+			ln(g2d, ramText());
+			if (fly)
+				ln(g2d, "Flight enabled!");
+			if (fill) {
+				String status = copyMode ? "Fill mode active! (copy)" : replaceMode ? "Fill mode active! (replace)" : "Fill mode active!";
+				ln(g2d, status);
+				ln(g2d, "Block A: " + posStr(x0, y0, z0));
+				ln(g2d, "Block B: " + posStr(x1, y1, z1));
 			}
-			if (showRot) {
-				SplitDecimal[] p = hudPos;
-				long fx = floorOf(p[0]), fy = -floorOf(p[1]), fz = floorOf(p[2]);
-				g2d.setColor(Color.green);
-				ln(g2d, "Chunk: (" + (fx >> SHIFT) + ", " + (fy >> SHIFT) + ", " + (fz >> SHIFT) + ")");
-				ln(g2d, "Index: (" + (fx & MASK) + ", " + (fy & MASK) + ", " + (fz & MASK) + ")");
-				if (degrees)
-					ln(g2d, "Rotation: (" + format(yaw * (180 / Math.PI), FMT1) + ", " + format(pitch * (180 / Math.PI), FMT1) + ")");
-				else
-					ln(g2d, "Rotation: (" + format(yaw, FMT3) + ", " + format(pitch, FMT3) + ")");
-			}
-			if (showCyan) {
-				g2d.setColor(Color.cyan);
-				ln(g2d, "Time: " + time);
-				ln(g2d, "Render Distance: " + dist + " (" + radius + ")");
-			}
-			if (showMagenta) {
-				g2d.setColor(Color.magenta);
-				ln(g2d, "Window Size: " + width + "x" + height + " (" + resX + "x" + resY + ", 1/" + (1 << 2 * (3 - detail)) + ")");
-				String mode = classic && xor ? "Retro" : xor ? "Bitwise" : classic ? "Classic" : "Complex";
-				ln(g2d, "Render Mode: " + mode);
-			}
-			if (showExtra) {
-				g2d.setColor(Color.white);
-				ln(g2d, "Hotbar Page: " + (page + 1) + "/" + pageCount() + " (particles: " + Particles.count + ")");
-				ln(g2d, ramText());
-				if (fly)
-					ln(g2d, "Flight enabled!");
-				if (hoveredY != NO_POS)
-					ln(g2d, "Looking at " + posStr(hoveredX, hoveredY, hoveredZ) + " : " + hoveredType);
-				if (fill) {
-					ln(g2d, "Fill mode active!");
-					ln(g2d, "Block A: " + posStr(x0, y0, z0));
-					ln(g2d, "Block B: " + posStr(x1, y1, z1));
-					if (copyMode) {
-						ln(g2d, "Copy mode active!");
-					} if (replaceMode) {
-						ln(g2d, "Replace mode active!");
-					}
-				}
-			}
+			if (hoveredY != NO_POS)
+				ln(g2d, "Looking at " + posStr(hoveredX, hoveredY, hoveredZ) + " : " + hoveredType);
 		} else if (option == 2 && controlsUIEnabled) {
 			g2d.setColor(Color.white);
-			ln(g2d, "Bitwise Nexus " + VERSION + ", made on November 30, 2026");
+			ln(g2d, "Bitwise Nexus " + VERSION + ", made on December 2, 2026");
 			g2d.setColor(Color.red);
 			ln(g2d, "Interface controls: F1 to hide all, F3 toggles HUD, F4 toggles controls HUD");
 			g2d.setColor(Color.yellow);
@@ -4950,24 +5018,23 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			ln(g2d, "Move Camera: Arrow Keys - Mouse");
 			ln(g2d, "Break Block: Left Click - Place Block: Right Click");
 			ln(g2d, "Pick Block: Middle Click");
+			ln(g2d, "Change Held Block: [1-" + hb.length + "] or Scroll Wheel");
 			g2d.setColor(Color.cyan);
 			ln(g2d, "Enable Flight: F");
-			ln(g2d, "Change Block Type: [1-" + hb.length + "] or Scroll Wheel");
-			ln(g2d, "Change Pixel Scale: P+ / M-");
-			ln(g2d, "Toggle Display Debug: F5+[1-6] - U to reset");
 			ln(g2d, "Take Screenshot: F2");
+			ln(g2d, "Switch Hotbar: Q/E");
+			ln(g2d, "Change Pixel Scale: P+ / M-");
 			ln(g2d, "Toggle VSync: F6");
 			ln(g2d, "Toggle Fullscreen: F11");
 			ln(g2d, "Reset Rotation: T");
 			g2d.setColor(Color.magenta);
-			ln(g2d, "Switch Hotbar: Q/E");
+			ln(g2d, "Open Teleport Menu: F10");
+			ln(g2d, "Open Bytebeat Player: K");
+			ln(g2d, "Spawn Chunk Outline: G");
+			ln(g2d, "Locate Feature: N to cycle target, B to teleport");
 			ln(g2d, "Fill Mode: F7; Left/Right Click to set Block A/B; F8 to execute, places held block");
 			ln(g2d, "Copy Mode: C to toggle while Fill Mode is on");
 			ln(g2d, "Replace Mode: R to toggle while Fill Mode is on");
-			ln(g2d, "Spawn Chunk Outline: G");
-			ln(g2d, "Open Teleport Menu: F10");
-			ln(g2d, "Locate Feature: N to cycle target, B to teleport");
-			ln(g2d, "Change Block Light Density: O");
 			ln(g2d, "Toggle GPU Renderer: F12");
 		}
 	}
@@ -5175,6 +5242,13 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			modifyGraphics.translate(-width/2.0,-height/2.0);
 			drawModifyUi(modifyGraphics);
 		}
+		if (musicUi) {
+			Graphics2D mg = (Graphics2D) g.create();
+			mg.setColor(new Color(0, 0, 0, 170)); mg.fillRect(0, 0, width, height);
+			double ms = musicUiScale();
+			mg.translate(width / 2.0, height / 2.0); mg.scale(ms, ms); mg.translate(-width / 2.0, -height / 2.0);
+			drawMusicUi(mg);
+		}
 	}
 
 	private static Path sharedWorldsPath() { return Path.of(SHARED_WORLDS_DIR).toAbsolutePath(); }
@@ -5202,7 +5276,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 					if (validNexusFile(f) || validNexusFile(backupOf(f).toFile())) found.add(f);
 				}
 			}
-		} catch (IOException ex) { frontMessage = "World folder unavailable: " + ex.getMessage(); }
+		} catch (IOException ex) { front("World folder unavailable: " + ex.getMessage()); }
 		found.sort(Comparator.comparing(f -> f.getName().toLowerCase(Locale.ROOT)));
 		return found;
 	}
@@ -5370,7 +5444,23 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 							dialogW - 30 * gui - dbw, 38 * gui),
 					"Delete World", true);
 		}
-		if (!frontMessage.isEmpty()) { g.setFont(pal(Font.PLAIN,13*gui)); g.setColor(new Color(255,190,130)); fm=g.getFontMetrics(); g.drawString(frontMessage,(width-fm.stringWidth(frontMessage))/2,height-18*gui); }
+		drawFrontMessage(g, gui);
+	}
+
+	static volatile long frontMessageTime;
+	static void front(String s) { frontMessage = s == null ? "" : s; frontMessageTime = System.currentTimeMillis(); }
+
+	private static void drawFrontMessage(Graphics2D g, int gui) {
+		final String s = frontMessage;
+		final long age = System.currentTimeMillis() - frontMessageTime;
+		if (s == null || s.isEmpty() || age >= 5000) return;
+		final int alpha = age < 4500 ? 255 : (int) (255 * (5000 - age) / 500.0);
+		g.setFont(pal(Font.BOLD, 16 * gui));
+		final FontMetrics fm = g.getFontMetrics();
+		final String t = ellipsize(fm, s, width - 24);
+		final int x = (width - fm.stringWidth(t)) / 2, y = height - 30 * gui;
+		g.setColor(new Color(0, 0, 0, alpha * 3 / 4)); g.drawString(t, x + gui, y + gui);
+		g.setColor(new Color(255, 190, 130, alpha)); g.drawString(t, x, y);
 	}
 
 	private static void drawFrontButton(Graphics2D g, Rectangle r, String text, boolean enabled) {
@@ -5398,8 +5488,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			final int n = discoverSharedWorlds().size();
 			worldSelection = n == 0 ? 0 : Math.min(worldSelection, n - 1);
 			worldScroll = Math.clamp(worldScroll, 0, Math.max(0, n - 1));
-			frontMessage = "World deleted.";
-		} else frontMessage = "Could not delete world.";
+			front("World deleted.");
+		} else front("Could not delete world.");
 	}
 
 	private void frontMenuClick(int mx, int my) {
@@ -5479,7 +5569,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 					if (lastFrontClickIndex == i && System.currentTimeMillis() - lastFrontClickTime < 450) {
 						File f = worlds.get(i);
 						tasks.add(() -> doLoad(f));
-						frontMessage = "Loading " + f.getName() + "…";
+						front("Loading " + f.getName() + "…");
 					}
 
 					lastFrontClickIndex = i;
@@ -5509,7 +5599,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			} else if (hasSelection && new Rectangle(actionX, secondY, third, bh).contains(mx, my)) {
 				File f = worlds.get(worldSelection);
 				tasks.add(() -> doLoad(f));
-				frontMessage = "Loading " + f.getName() + "…";
+				front("Loading " + f.getName() + "…");
 
 			} else if (new Rectangle(actionX + third + 8 * gui, secondY, third, bh).contains(mx, my)) {
 				loadExternalWorld();
@@ -5574,8 +5664,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private void loadExternalWorld() {
 		JFileChooser fc=new JFileChooser(); fc.setDialogTitle("Load Nexus world"); fc.setAcceptAllFileFilterUsed(false); fc.setFileFilter(new FileNameExtensionFilter("Nexus world (*.nexus)","nexus")); chooser(fc);
 		if(fc.showOpenDialog(frame)!=JFileChooser.APPROVE_OPTION)return;
-		File f=fc.getSelectedFile(); if(!validNexusFile(f)){frontMessage="Not a valid Nexus world.";return;}
-		tasks.add(()->doLoad(f)); frontMessage="Loading "+f.getName()+"…";
+		File f=fc.getSelectedFile(); if(!validNexusFile(f)){front("Not a valid Nexus world.");return;}
+		tasks.add(()->doLoad(f)); front("Loading "+f.getName()+"…");
 	}
 
 	static final double[] AMPS = { 1, 10, 100 };
@@ -5589,7 +5679,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			if (!Double.isFinite(v) || v <= 0) throw new NumberFormatException();
 			createAmp = v;
 		} catch (NumberFormatException _) {
-			frontMessage = "Amplitude must be a finite positive number.";
+			front("Amplitude must be a finite positive number.");
 		}
 		ampEdit = Double.toString(createAmp);
 		ampCaret = ampAnchor = ampEdit.length();
@@ -5600,10 +5690,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private void createWorldNow() {
 		if (!mainMenu) return;
 		String name=createWorldName;
-		if(name==null||!name.matches("[A-Za-z0-9_ -]{1,32}")||name.isBlank()){frontMessage="Use letters, numbers, spaces, _ or - (1–32 chars).";return;}
+		if(name==null||!name.matches("[A-Za-z0-9_ -]{1,32}")||name.isBlank()){front("Use letters, numbers, spaces, _ or - (1–32 chars).");return;}
 		try {
 			Files.createDirectories(sharedWorldsPath()); File target=sharedWorldsPath().resolve(name+".nexus").toFile();
-			if(target.exists()){frontMessage="A world with that name already exists.";return;}
+			if(target.exists()){front("A world with that name already exists.");return;}
 			// Stop the title-screen preview before changing any player coordinates: it
 			// writes its own fixed X/Y/Z and enables flight every preview frame.
 			mainMenu = false;
@@ -5626,15 +5716,15 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			activeSaveFile=target; persistentStorage=true; lastPersistentSave=System.currentTimeMillis();
 			fly = false;
 			lock=true; focus=true; frame.setCursor(hidden); center();
-			doSave(target); frontMessage=""; frontScreen=0;
+			doSave(target); frontMessage = ""; frontScreen=0;
 			invalidateWorldList();
-		} catch(Exception ex){worldLoading=false;worldLoadReadyAt=0L;frontMessage="Could not create world: "+ex.getMessage(); mainMenu=true;}
+		} catch(Exception ex){worldLoading=false;worldLoadReadyAt=0L;front("Could not create world: " + ex.getMessage()); mainMenu=true;}
 	}
 
 	private void handleFrontKey(KeyEvent e) {
 		int code=e.getKeyCode(); boolean ctrl=e.isControlDown()||e.isMetaDown();
 		if ((frontScreen == 3 || frontScreen == 2) && handleRgbEditKey(code)) return;
-		if(code==KeyEvent.VK_ESCAPE){if(frontScreen==0){return;} if(frontScreen==3){frontScreen=0;settingsMenu=false;settingsPage=0;} else if(frontScreen==2){frontScreen=1;frontMessage="";} else {frontScreen=0;frontMessage="";} return;}
+		if(code==KeyEvent.VK_ESCAPE){if(frontScreen==0){return;} if(frontScreen==3){frontScreen=0;settingsMenu=false;settingsPage=0;} else if(frontScreen==2){frontScreen=1;frontMessage = "";} else {frontScreen=0;frontMessage = "";} return;}
 		if(frontScreen==3){if(code==KeyEvent.VK_ENTER){settingsMenu=false;settingsPage=0;frontScreen=0;}return;}
 		if(frontScreen == 1) {
 			if (code == KeyEvent.VK_UP || code == KeyEvent.VK_DOWN) {
@@ -5656,7 +5746,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				if (worldSelection >= 0 && worldSelection < worlds.size()) {
 					File selected = worlds.get(worldSelection);
 					tasks.add(() -> doLoad(selected));
-					frontMessage = "Loading " + selected.getName() + "…";
+					front("Loading " + selected.getName() + "…");
 				}
 				return;
 			}
@@ -6254,6 +6344,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 	}
 
+	static final ExecutorService savePool = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("nexus-save").daemon().priority(Thread.MIN_PRIORITY + 1).factory());
+
 	private static void doSave(File file) {
 		persistentStorage = true;
 		activeSaveFile = file;
@@ -6334,7 +6426,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static boolean autosaveDue(long now) {
 		final long since = now - lastPersistentSave;
 		if (since < 60_000L) return false;
-		final int wv = worldVer;
+		final int wv = editVer;
 		if (wv == lastSavedWorldVer && since < 300_000L) return false;
 		lastSavedWorldVer = wv;
 		return true;
@@ -6473,7 +6565,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 		worldLoading = false; worldLoadReadyAt = 0L;
 		first.printStackTrace();
-		JOptionPane.showMessageDialog(frame, "Failed to load world:\n" + first.getMessage());
+		final String msg = String.valueOf(first.getMessage());
+		front("Failed to load world.");
+		SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(frame, "Failed to load world:\n" + msg));
 	}
 
 	private static void loadWorld(File source, File save) throws Exception {
@@ -6630,6 +6724,180 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			int by = y + h - 52;
 			drawButton(g,new Rectangle(x+20,by,(w-48)/2,32),"Apply & Teleport",0.8f);
 			drawButton(g,new Rectangle(x+28+(w-48)/2,by,(w-48)/2,32),"Cancel",0.8f);
+		} finally { g.dispose(); }
+	}
+
+	private static double musicUiScale() {
+		final double req = Math.clamp(scale, 1, 3);
+		return Math.clamp(Math.min((height - 24.0) / MUSIC_H, (width - 24.0) / MUSIC_W), 0.5, req);
+	}
+
+	/** 0 prev, 1 pause, 2 stop, 3 next, 4 set default, 5 apply, 6 close, 7 rate field, 8 length field (menu space). */
+	private static Rectangle[] musicRects() {
+		final int w = MUSIC_W, h = MUSIC_H, x = (width - w) / 2, y = (height - h) / 2;
+		final Rectangle[] r = new Rectangle[9];
+		final int bw = (w - 40 - 3 * 8) / 4, b3 = (w - 40 - 2 * 8) / 3;
+		for (int i = 0; i < 4; i++) r[i] = new Rectangle(x + 20 + i * (bw + 8), y + 114, bw, 32);
+		for (int i = 0; i < 3; i++) r[4 + i] = new Rectangle(x + 20 + i * (b3 + 8), y + h - 48, b3, 32);
+		r[7] = new Rectangle(x + 190, y + 160, w - 220, 27);
+		r[8] = new Rectangle(x + 190, y + 194, w - 220, 27);
+		return r;
+	}
+
+	private static void loadMusicFields() {
+		final int sel = musicSelected;
+		musicFields = new String[] { Integer.toString(musicRate(sel)), Integer.toString(musicSeconds) };
+		musicFieldsFor = sel;
+		musicCaret = musicAnchor = musicFields[Math.clamp(musicFocus, 0, 1)].length();
+	}
+
+	private void openMusicDialog() {
+		musicUi = true; dialogOpen = true; lock = false;
+		frame.setCursor(Cursor.getDefaultCursor());
+		velX = velY = velZ = 0;
+		musicFocus = 0; musicNote = ""; loadMusicFields();
+		synchronized (input) { input.clear(); }
+		repaint();
+	}
+
+	private void closeMusicDialog() { musicUi = false; dialogOpen = false; repaint(); }
+
+	private void applyMusicFields() {
+		try {
+			final int sel = musicSelected;
+			final int rate = clampRate(Integer.parseInt(musicFields[0].trim()));
+			final int len = Math.clamp(Integer.parseInt(musicFields[1].trim()), MUSIC_LEN_MIN, MUSIC_LEN_MAX);
+			musicRates[sel] = rate == Integer.parseInt(BYTEBEAT[sel][2]) ? 0 : rate;
+			musicSeconds = len;
+			saveSettings();
+			musicFieldsFor = -1;                       // reload the clamped values
+			if (musicEnabled) musicPlay(sel);
+			musicNote = musicEnabled ? "Saved. Restarting track..." : "Saved. Music is off in Settings.";
+		} catch (NumberFormatException ex) { musicNote = "Enter whole numbers only."; }
+	}
+
+	private void musicUiClick(int sx, int sy) {
+		final Point m = toMenu(sx, sy, musicUiScale());
+		final Rectangle[] R = musicRects();
+		for (int i = 7; i <= 8; i++)
+			if (R[i].contains(m)) {
+				musicFocus = i - 7;
+				musicCaret = musicAnchor = caretFromX(musicFields[musicFocus], pal(Font.PLAIN, 14), m.x - (R[i].x + 9));
+				repaint(); return;
+			}
+		for (int i = 0; i < 7; i++)
+			if (R[i].contains(m)) {
+				musicNote = "";
+				switch (i) {
+					case 0 -> musicStep(-1);
+					case 1 -> musicTogglePause();
+					case 2 -> musicStop();
+					case 3 -> musicStep(1);
+					case 4 -> { musicDefaultName = BYTEBEAT[musicSelected][0]; saveSettings(); musicNote = "Default track saved."; }
+					case 5 -> applyMusicFields();
+					default -> closeMusicDialog();
+				}
+				break;
+			}
+		repaint();
+	}
+
+	private static void musicInsert(String s) {
+		final StringBuilder d = new StringBuilder();
+		for (char c : s.toCharArray()) if (c >= '0' && c <= '9') d.append(c);
+		final String v = musicFields[musicFocus];
+		final int a = Math.min(musicCaret, musicAnchor), b = Math.max(musicCaret, musicAnchor);
+		final String nv = v.substring(0, a) + d + v.substring(b);
+		if (nv.length() > 7) return;
+		musicFields[musicFocus] = nv;
+		musicCaret = musicAnchor = a + d.length();
+	}
+
+	private void handleMusicKey(KeyEvent e) {
+		final int code = e.getKeyCode();
+		final boolean ctrl = e.isControlDown() || e.isMetaDown(), shift = e.isShiftDown();
+		if (code == KeyEvent.VK_ESCAPE) { closeMusicDialog(); return; }
+		if (code == KeyEvent.VK_ENTER) { applyMusicFields(); return; }
+		if (code == KeyEvent.VK_TAB) { musicFocus = 1 - musicFocus; musicCaret = musicAnchor = musicFields[musicFocus].length(); return; }
+		final String v = musicFields[musicFocus];
+		final int a = Math.min(musicCaret, musicAnchor), b = Math.max(musicCaret, musicAnchor);
+		if (ctrl && code == KeyEvent.VK_A) { musicAnchor = 0; musicCaret = v.length(); return; }
+		if (ctrl && code == KeyEvent.VK_V) {
+			try { if (Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor) instanceof String clip) musicInsert(clip); }
+			catch (Exception _) { }
+			return;
+		}
+		if (code == KeyEvent.VK_LEFT || code == KeyEvent.VK_RIGHT) {
+			final int pos = !shift && a != b ? (code == KeyEvent.VK_LEFT ? a : b)
+					: Math.clamp(musicCaret + (code == KeyEvent.VK_LEFT ? -1 : 1), 0, v.length());
+			musicCaret = pos; if (!shift) musicAnchor = pos;
+			return;
+		}
+		if (code == KeyEvent.VK_HOME || code == KeyEvent.VK_END) {
+			musicCaret = code == KeyEvent.VK_HOME ? 0 : v.length(); if (!shift) musicAnchor = musicCaret;
+			return;
+		}
+		if (code == KeyEvent.VK_BACK_SPACE || code == KeyEvent.VK_DELETE) {
+			if (a != b) { musicFields[musicFocus] = v.substring(0, a) + v.substring(b); musicCaret = musicAnchor = a; }
+			else if (code == KeyEvent.VK_BACK_SPACE && musicCaret > 0) { musicFields[musicFocus] = v.substring(0, musicCaret - 1) + v.substring(musicCaret); musicCaret = musicAnchor = musicCaret - 1; }
+			else if (code == KeyEvent.VK_DELETE && musicCaret < v.length()) musicFields[musicFocus] = v.substring(0, musicCaret) + v.substring(musicCaret + 1);
+		}
+	}
+
+	private void drawMusicUi(Graphics2D g) {
+		try {
+			g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+			if (musicFieldsFor != musicSelected) loadMusicFields();
+			final Rectangle[] R = musicRects();
+			final int w = MUSIC_W, h = MUSIC_H, x = (width - w) / 2, y = (height - h) / 2;
+			g.setColor(new Color(27, 28, 33, 245)); g.fillRoundRect(x, y, w, h, 16, 16);
+			g.setColor(new Color(115, 125, 145)); g.drawRoundRect(x, y, w, h, 16, 16);
+			g.setFont(pal(Font.BOLD, 22)); g.setColor(Color.WHITE); centered(g, "bytebeat :3", width / 2, y + 34);
+			final String[] t = BYTEBEAT[musicSelected];
+			final MusicVoice mv = musicVoice;
+			String st = musicState;
+			if (mv != null) st = (musicPaused ? "Paused" : "Playing") + " - " + mmss(mv.position / RATE) + " / " + mmss(mv.loopSamples / mv.rate);
+			else if (musicStopped) st = "Stopped";
+			g.setFont(pal(Font.PLAIN, 14));
+			FontMetrics fm = g.getFontMetrics();
+			g.setColor(new Color(220, 224, 232));
+			g.drawString(ellipsize(fm, "Selected: " + t[0] + " by " + t[1], w - 40), x + 20, y + 62);
+			g.drawString(ellipsize(fm, "Default: " + musicDefaultName, w - 40), x + 20, y + 82);
+			g.drawString(ellipsize(fm, "Status: " + st + (musicEnabled ? "" : " (music is off in Settings)"), w - 40), x + 20, y + 102);
+			drawButton(g, R[0], "Previous", 0.8f);
+			drawButton(g, R[1], musicStopped ? "Play" : musicPaused ? "Resume" : "Pause", 0.8f);
+			drawButton(g, R[2], "Stop", 0.8f);
+			drawButton(g, R[3], "Next", 0.8f);
+			drawButton(g, R[4], "Set as Default", 0.8f);
+			drawButton(g, R[5], "Apply & Replay", 0.8f);
+			drawButton(g, R[6], "Close", 0.8f);
+			for (int i = 0; i < 2; i++) {
+				final Rectangle f = R[7 + i];
+				g.setFont(pal(Font.PLAIN, 14)); fm = g.getFontMetrics();
+				g.setColor(new Color(220, 224, 232)); g.drawString(i == 0 ? "Sample Rate (Hz):" : "Track Length (s):", x + 20, f.y + 19);
+				g.setColor(i == musicFocus ? new Color(65, 86, 112) : new Color(45, 47, 54)); g.fillRoundRect(f.x, f.y, f.width, f.height, 6, 6);
+				g.setColor(i == musicFocus ? new Color(120, 190, 255) : new Color(90, 93, 104));
+				final Stroke oldFieldStroke = g.getStroke(); g.setStroke(new BasicStroke(1.0f)); g.drawRoundRect(f.x, f.y, f.width, f.height, 6, 6); g.setStroke(oldFieldStroke);
+				final String val = musicFields[i] == null ? "" : musicFields[i];
+				final int tx = f.x + 9;
+				if (i == musicFocus) {
+					final int a = Math.clamp(Math.min(musicCaret, musicAnchor), 0, val.length()), b = Math.clamp(Math.max(musicCaret, musicAnchor), 0, val.length());
+					if (a != b) {
+						final int sx = tx + fm.stringWidth(val.substring(0, a)), ex = tx + fm.stringWidth(val.substring(0, b));
+						g.setColor(new Color(75, 112, 165)); g.fillRect(sx, f.y + 4, Math.max(1, ex - sx), f.height - 8);
+					}
+				}
+				g.setColor(Color.WHITE); g.drawString(val, tx, f.y + 18);
+				if (i == musicFocus && System.currentTimeMillis() % 1000 < 550) {
+					final int cx = tx + fm.stringWidth(val.substring(0, Math.clamp(musicCaret, 0, val.length())));
+					g.setColor(Color.WHITE);
+					final Stroke oldStroke = g.getStroke(); g.setStroke(new BasicStroke(0.5f));
+					g.drawLine(cx, f.y + 5, cx, f.y + f.height - 5);
+					g.setStroke(oldStroke);
+				}
+			}
+			g.setFont(pal(Font.PLAIN, 12)); g.setColor(new Color(255, 200, 120));
+			g.drawString(musicNote, x + 20, y + h - 60);
 		} finally { g.dispose(); }
 	}
 
@@ -7013,6 +7281,12 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (code == KeyEvent.VK_F11) { toggleFullscreenRequested = true; return; }
 		if (mainMenu) { handleFrontKey(e); repaint(); return; }
 		if (dead) { if (code == KeyEvent.VK_F2) takeScreenshot(); return; }
+		if (musicUi) { handleMusicKey(e); repaint(); return; }
+		if (!paused && !dialogOpen && code == KeyEvent.VK_K) {
+			paused = true; settingsMenu = false; quitConfirm = false; lock = false;
+			frame.setCursor(Cursor.getDefaultCursor()); synchronized (input) { input.clear(); }
+			openMusicDialog(); return;
+		}
 		if (!survival && !paused && !dialogOpen && code == KeyEvent.VK_F10) { paused=true; settingsMenu=false; lock=false; frame.setCursor(Cursor.getDefaultCursor()); openModifyDialog(); return; }
 		if (modifyUi) {
 			if(code==KeyEvent.VK_ESCAPE){modifyUi=false;dialogOpen=false;repaint();return;}
@@ -7058,19 +7332,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 		if (code == KeyEvent.VK_ESCAPE) { paused=true; settingsMenu=false; quitConfirm=false; lock=false; frame.setCursor(Cursor.getDefaultCursor()); synchronized(input){input.clear();} velX=velY=velZ=0; repaint(); return; }
 		if (code == KeyEvent.VK_F2) { takeScreenshot(); return; }
-		if (code == KeyEvent.VK_O) {
-			long now = System.currentTimeMillis();
-			if (now - lastBlockLightDensityKey >= 250) {
-				lastBlockLightDensityKey = now;
-				int density = blockLightDensity;
-				blockLightDensity = density >= 16 ? 1 : density << 1;
-				lightVer++;
-				say("Block light density: " + blockLightDensity + "x" + blockLightDensity);
-				update = true;
-				repaint();
-			}
-			return;
-		}
 		if (code == KeyEvent.VK_CONTROL)
 			sprintRequest = true;
 		switch (code) {
@@ -7137,6 +7398,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 		if (dead) { Point dp = SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), this); deathClick(dp.x, dp.y); return; }
 		if (modifyUi) { Point p=SwingUtilities.convertPoint((Component)e.getSource(),e.getPoint(),this); double gs=Math.max(1,scale); int mx=(int)Math.round(width/2.0+(p.x-width/2.0)/gs), my=(int)Math.round(height/2.0+(p.y-height/2.0)/gs); modifyUiClick(mx,my); return; }
+		if (musicUi) { Point mp = SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), this); musicUiClick(mp.x, mp.y); return; }
 		if (dialogOpen) return;
 		if (paused) {
 			final Point p = SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), this);
@@ -7221,11 +7483,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	@Override
 	public void mouseWheelMoved(MouseWheelEvent e) {
-		if (mainMenu && frontScreen == 1) {
-			scrollWorldList(e);
-			return;
-		}
-		if (dead) return;
+		if (mainMenu && frontScreen == 1) { scrollWorldList(e); return; }
+		if (dead || paused || dialogOpen || hotbar.length == 0) return;
 		int len = hotbar.length;
 		int h = heldBlock + (e.getUnitsToScroll() < 0 ? -1 : 1);
 		if (h < 0) h = len - 1;
@@ -7234,6 +7493,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	}
 
 	public void keyTyped(KeyEvent e) {
+		if (musicUi) { char c = e.getKeyChar(); if (c >= '0' && c <= '9') { musicInsert(String.valueOf(c)); repaint(); } return; }
 		if (!modifyUi) return;
 		char ch=e.getKeyChar();
 		if (Character.isISOControl(ch)) return;
@@ -7334,7 +7594,7 @@ final class GpuTracer {
 	static final AtomicLong genGpu = new AtomicLong(), genCpu = new AtomicLong();
 	private final MemorySegment genQueue;
 	private final Object genLock = new Object();
-	private volatile boolean genReady, idleFreed;
+	private volatile boolean genReady;
 	private MemorySegment genDensK;
 	private MemorySegment genCaveK;
 	private MemorySegment gLift;
@@ -7348,9 +7608,9 @@ final class GpuTracer {
 	private MemorySegment gGws;
 	private Arena genArena;
 	private long genBytes, lastCompact;
-	private static final long COMPACT_MIN = 256L << 20, COMPACT_GAP = 20_000L, TRIM_MS = 3000L;
+    private static final long TRIM_MS = 3000L;
 	static final boolean GPU_BLOCK_LIGHT = true;
-	private static final int LC_MAX_CLUSTERS = 1 << 21;
+	private static final int LC_MAX_CLUSTERS = 1 << 18, LC_CELL_CAP = 64;
 	private record ChunkLights(long kx, long ky, long kz, float[] c, int n) { } // c: lx,ly,lz,r,g,b per cluster (chunk-local centroid)
 	private ChunkLights[] lcache = new ChunkLights[0];
 	private MemorySegment bLtab, bLtabI, bLcl;
@@ -7412,8 +7672,16 @@ final class GpuTracer {
 
 	private static void ok(int err, String what) { if (err != 0) throw new IllegalStateException(what + " failed (" + err + ")"); }
 
-	// ---------- entry points ----------
+	private static long retryAt;      // time (ms) when a runtime fault may be retried; 0 = no retry pending
+	private static int retryCount;    // auto-retries used since the last manual F12 retry
+
 	static int frame() {
+		partLitN = 0; // declared with the particle fields (static volatile int partLitN)
+		if (failed && gpuEnabled && retryAt != 0 && retryCount < 3 && System.currentTimeMillis() >= retryAt) {
+			retryCount++;
+			retryAt = 0;
+			failed = false;
+		}
 		if (!gpuEnabled || failed) { releaseIdle(); return 0; }
 		final GpuTracer t = inst;
 		if (t == null) {
@@ -7427,7 +7695,7 @@ final class GpuTracer {
 						System.out.println("GPU kernel ready in " + (System.nanoTime() - t0) / 1_000_000 + " ms");
 					} catch (Throwable e) {
 						System.err.println("GPU renderer disabled: " + e);
-						failed = true;
+						failed = true; // init failures are not retried (retryAt stays 0)
 						say("GPU renderer unavailable - using CPU");
 					} finally { building = false; }
 				});
@@ -7439,6 +7707,7 @@ final class GpuTracer {
 		} catch (Throwable e) {
 			System.err.println("GPU renderer disabled: " + e);
 			failed = true;
+			retryAt = System.currentTimeMillis() + 10_000L; // runtime fault: try again in 10 s, up to 3 times
 			inst = null;
 			t.close();
 			say("GPU renderer unavailable - using CPU");
@@ -7446,7 +7715,7 @@ final class GpuTracer {
 		}
 	}
 
-	static void retry() { failed = false; }
+	static void retry() { failed = false; retryCount = 0; retryAt = 0; }
 
 	private static int glowCursor;
 	private static boolean glowAny, glowAcc;
@@ -7482,7 +7751,6 @@ final class GpuTracer {
 	private MemorySegment bKey, bInfo, bAtlas, bCrack, bOut, bOpq, bGlow, bGrid, bIp, bLp, bFp, bCave;
 	private long caveCap;
 	private CaveFog.Field caveSeen;
-	private int caveN;
 	private final MemorySegment gws, lws, gof;
 	private boolean integrated;
 	private final int bandMax;
@@ -7497,7 +7765,107 @@ final class GpuTracer {
 	private boolean[] lPresent;
 	private boolean argsDirty = true;
 	private final MemorySegment progMain;
-   private MemorySegment progGen;
+    private MemorySegment progGen, pkernel, bPin, bPout, genBiomeK, progBiome, gPerlin, pws;
+	private int[] pIn = new int[0];
+	private int pCap;
+	private boolean particleFault;
+	static int[] partLit = new int[0];
+	static volatile int partLitN;
+
+	private void argInt(MemorySegment k, int i, int v, Arena t) throws Throwable {
+		final MemorySegment h = t.allocate(I);
+		h.set(I, 0, v);
+		ok((int) setArg.invoke(k, i, 4L, h), "clSetKernelArg");
+	}
+
+	/** Builds a program; prints the log and returns null on failure. */
+	private MemorySegment buildMain(Arena a, MemorySegment dev, MemorySegment d1, String srcText) throws Throwable {
+		final MemorySegment err = a.allocate(I), src = a.allocateFrom(srcText), ptrs = a.allocate(P);
+		ptrs.set(P, 0, src);
+		final MemorySegment prog = (MemorySegment) createProgram.invoke(ctx, 1, ptrs, MemorySegment.NULL, err);
+		ok(err.get(I, 0), "clCreateProgramWithSource");
+		if ((int) buildProgram.invoke(prog, 1, d1, a.allocateFrom("-cl-mad-enable"), MemorySegment.NULL, MemorySegment.NULL) == 0) return prog;
+		final MemorySegment sz = a.allocate(J);
+		getBuildInfo.invoke(prog, dev, 0x1183, 0L, MemorySegment.NULL, sz);
+		final MemorySegment log = a.allocate(Math.max(1, sz.get(J, 0)));
+		getBuildInfo.invoke(prog, dev, 0x1183, sz.get(J, 0), log, MemorySegment.NULL);
+		System.err.println("OpenCL build failed:\n" + log.getString(0));
+		releaseProgram.invoke(prog);
+		return null;
+	}
+
+	private boolean biomeOnGpu(long gcx, long gcz, int R, int N) throws Throwable {
+		if (!genReady || genBiomeK == null || gPerlin == null || closed || genRange(gcx * 16, 0, gcz * 16)) return false;
+		try (Arena t = Arena.ofConfined()) {
+			argBuf(genBiomeK, 0, gPerlin, t); argBuf(genBiomeK, 1, bGrid, t);
+			argLong(genBiomeK, 2, gcx, t); argLong(genBiomeK, 3, gcz, t);
+			argInt(genBiomeK, 4, R, t); argInt(genBiomeK, 5, N, t); argInt(genBiomeK, 6, terrain3D ? 1 : 0, t);
+			pws.set(J, 0, (long) N * N);
+			ok((int) enqueue.invoke(queue, genBiomeK, 1, MemorySegment.NULL, pws, MemorySegment.NULL, 0, MemorySegment.NULL, MemorySegment.NULL), "biome enqueue");
+		}
+		return true;   // same in-order queue as the trace kernel, so no wait is needed
+	}
+
+	private void initBiome(Arena a, MemorySegment dev, MemorySegment d1, String flags) {
+		try {
+			final MemorySegment err = a.allocate(I), src = a.allocateFrom(GEN_KERNEL + BIOME_KERNEL), ptrs = a.allocate(P);
+			ptrs.set(P, 0, src);
+			progBiome = (MemorySegment) createProgram.invoke(ctx, 1, ptrs, MemorySegment.NULL, err);
+			ok(err.get(I, 0), "clCreateProgramWithSource(biome)");
+			if ((int) buildProgram.invoke(progBiome, 1, d1, a.allocateFrom(flags), MemorySegment.NULL, MemorySegment.NULL) != 0) {
+				final MemorySegment sz = a.allocate(J);
+				getBuildInfo.invoke(progBiome, dev, 0x1183, 0L, MemorySegment.NULL, sz);
+				final MemorySegment log = a.allocate(Math.max(1, sz.get(J, 0)));
+				getBuildInfo.invoke(progBiome, dev, 0x1183, sz.get(J, 0), log, MemorySegment.NULL);
+				System.err.println("GPU biome kernel build failed (CPU lattice stays):\n" + log.getString(0));
+				return;
+			}
+			genBiomeK = (MemorySegment) createKernel.invoke(progBiome, a.allocateFrom("biomeK"), err);
+			ok(err.get(I, 0), "clCreateKernel(biomeK)");
+			gPerlin = buf(4L, 128 * 8L);
+			final MemorySegment hp = genArena.allocate(128 * 8L, 8);
+			MemorySegment.copy(PERLIN, 0, hp, ValueLayout.JAVA_DOUBLE, 0L, PERLIN.length);
+			ok((int) writeBuffer.invoke(genQueue, gPerlin, 1, 0L, 128 * 8L, hp, 0, MemorySegment.NULL, MemorySegment.NULL), "biome perlin upload");
+			System.out.println("GPU biome lattice ready");
+		} catch (Throwable e) {
+			genBiomeK = null;
+			System.err.println("GPU biome lattice unavailable: " + e);
+		}
+	}
+
+	/** One work-item per particle. Returns false if the CPU must light them (never throws). */
+	private boolean lightParticles(long pbx, long pby, long pbz) {
+		final int n = Particles.count;
+		if (pkernel == null || particleFault || n == 0) return false;
+		try {
+			if (pIn.length < n * 5) pIn = new int[Math.max(n * 5, 20480)];
+			final long ox = Particles.oX - pbx, oy = Particles.oY - pby, oz = Particles.oZ - pbz;
+			final double[] X = Particles.pX, Y = Particles.pY, Z = Particles.pZ;
+			for (int i = 0; i < n; i++) {
+				final long vx = ox + (long) Math.floor(X[i]), vy = oy + (long) Math.floor(Y[i]), vz = oz + (long) Math.floor(Z[i]);
+				if (!fits(vx) || !fits(vy) || !fits(vz)) return false;
+				final double rx = ox + X[i] - Render.rpx, ry = oy + Y[i] - Render.rpy, rz = oz + Z[i] - Render.rpz;
+				final int o = i * 5;
+				pIn[o] = (int) vx; pIn[o + 1] = (int) vy; pIn[o + 2] = (int) vz; pIn[o + 3] = Particles.color[i];
+				pIn[o + 4] = Float.floatToRawIntBits((float) Math.sqrt(rx * rx + ry * ry + rz * rz));
+			}
+			if (n > pCap) { free(bPin); free(bPout); pCap = Math.max(n, 4096); bPin = buf(4L, pCap * 20L); bPout = buf(4L, pCap * 4L); }
+			up(bPin, 0, pIn, 0, n * 5, I);
+			try (Arena t = Arena.ofConfined()) {
+				argBuf(pkernel, 31, bPin, t); argBuf(pkernel, 32, bPout, t); argInt(pkernel, 33, n, t);
+				pws.set(J, 0, n);
+				ok((int) enqueue.invoke(queue, pkernel, 1, MemorySegment.NULL, pws, MemorySegment.NULL, 0, MemorySegment.NULL, MemorySegment.NULL), "particle enqueue");
+			}
+			ok((int) readBuffer.invoke(queue, bPout, 1, 0L, n * 4L, stage, 0, MemorySegment.NULL, MemorySegment.NULL), "particle read");
+			if (partLit.length < n) partLit = new int[n + (n >> 1)];
+			MemorySegment.copy(stage, I, 0L, partLit, 0, n);
+			return true;
+		} catch (Throwable e) {
+			particleFault = true;
+			System.err.println("GPU particle lighting disabled: " + e);
+			return false;
+		}
+	}
 
 	// biome lattice (16-block spacing): toroidal cache of noise samples + the camera-relative copy sent to the GPU
 	private long[] tagX = new long[0], tagZ = new long[0];
@@ -7557,19 +7925,14 @@ final class GpuTracer {
 			ok(err.get(I, 0), "clCreateCommandQueue");
 			genQueue = (MemorySegment) createQueue.invoke(ctx, dev, 0L, err);
 			ok(err.get(I, 0), "clCreateCommandQueue(gen)");
-			final MemorySegment src = a.allocateFrom(KERNEL), ptrs = a.allocate(P);
-			ptrs.set(P, 0, src);
-			MemorySegment prog = progMain = (MemorySegment) createProgram.invoke(ctx, 1, ptrs, MemorySegment.NULL, err);
-			ok(err.get(I, 0), "clCreateProgramWithSource");
-			if ((int) buildProgram.invoke(prog, 1, d1, a.allocateFrom("-cl-mad-enable"), MemorySegment.NULL, MemorySegment.NULL) != 0) {
-				final MemorySegment sz = a.allocate(J);
-				getBuildInfo.invoke(prog, dev, 0x1183, 0L, MemorySegment.NULL, sz);
-				final MemorySegment log = a.allocate(Math.max(1, sz.get(J, 0)));
-				getBuildInfo.invoke(prog, dev, 0x1183, sz.get(J, 0), log, MemorySegment.NULL);
-				throw new IllegalStateException("OpenCL build failed:\n" + log.getString(0));
-			}
+			MemorySegment prog = buildMain(a, dev, d1, KERNEL + PARTICLE_KERNEL);
+			final boolean withParticles = prog != null;
+			if (!withParticles) { System.err.println("Particle kernel failed to build: particles will be lit on the CPU"); prog = buildMain(a, dev, d1, KERNEL); }
+			if (prog == null) throw new IllegalStateException("OpenCL build failed");
+			progMain = prog;
 			kernel = (MemorySegment) createKernel.invoke(prog, a.allocateFrom("trace"), err);
 			ok(err.get(I, 0), "clCreateKernel");
+			if (withParticles) { pkernel = (MemorySegment) createKernel.invoke(prog, a.allocateFrom("particleK"), err); ok(err.get(I, 0), "clCreateKernel(particleK)"); }
 			say("GPU renderer: " + name);
 			initGen(a, dev, d1);
 		}
@@ -7579,7 +7942,7 @@ final class GpuTracer {
 		bIp = buf(4L, 384 * 4L); bLp = buf(4L, 6 * 8L); bFp = buf(4L, 48 * 4L);
 		bLtab = buf(4L, 24); bLtabI = buf(4L, 8); bLcl = buf(4L, 24);
 		bCave = buf(4L, 64);
-		gws = own.allocate(16, 8); lws = own.allocate(16, 8); gof = own.allocate(16, 8);
+		gws = own.allocate(16, 8); pws = own.allocate(8, 8); lws = own.allocate(16, 8); gof = own.allocate(16, 8);
 		lws.setAtIndex(J, 0, 8); lws.setAtIndex(J, 1, 8);
 		final byte[] k = new byte[BREAK_STAGES * 256];
 		for (int s = 0; s < BREAK_STAGES; s++)
@@ -7593,14 +7956,17 @@ final class GpuTracer {
 	}
 
 	private static final double BAND_TARGET_MS = 4;
-	private static final long BAND_START_PX = 8192;
+	private static final long BAND_START_PX = 8192, BAND_SLOW_MS = 60;
+	private long bandCarry = BAND_START_PX;
+	private int slowStreak;
 	private double msPerPx; // worst recent cost per pixel, decays slowly
+	private boolean lightBusy;
 
 	private void dispatch(int W, int H) throws Throwable {
 		final long gw = ((W + 7) / 8) * 8L, gh = ((H + 7) / 8) * 8L;
-		final long maxPx = integrated ? (1L << 16) : (1L << 18);
+		final long maxPx = (integrated ? (1L << 16) : (1L << 18)) >> (lightBusy ? 2 : 0);
 		final long t00 = System.nanoTime();
-		long cur = BAND_START_PX;
+		long cur = Math.clamp(bandCarry, 64L, maxPx);   // start where last frame ended, not from scratch
 		if (msPerPx > 0) cur = Math.clamp(Math.min(cur, (long) (BAND_TARGET_MS / msPerPx)), 64L, maxPx);
 		int bands = 0;
 		long y0 = 0, x0 = 0;
@@ -7620,15 +7986,17 @@ final class GpuTracer {
 			ok((int) finish.invoke(queue), "clFinish");
 			final double ms = (System.nanoTime() - t0) / 1e6;
 			final long px = cols * rows;
-			// A tiny band that is still extremely slow means this device can't run the renderer: bail out to the CPU.
 			if (ms > 750 && px <= 256) throw new IllegalStateException("GPU too slow on this device (" + (int) ms + " ms for " + px + " px)");
+			if (ms > 1500) { if (++slowStreak >= 3) throw new IllegalStateException("GPU stalled repeatedly (" + (int) ms + " ms)"); }
+			else slowStreak = 0;                                   // one hitch must not kill the renderer
 			msPerPx = Math.max(ms / px, msPerPx * 0.97);
-			// grow at most 1.5x per band and never beyond what the measured worst-case cost allows
 			cur = Math.clamp(Math.min((long) (BAND_TARGET_MS / msPerPx), cur + cur / 2), 64L, maxPx);
+			if (ms > BAND_SLOW_MS) { cur = Math.max(64L, cur / 2); if (ms > 250) LockSupport.parkNanos(1_000_000L); }
 			bands++;
 			x0 += cols;
 			if (x0 >= gw) { x0 = 0; y0 += rows; }
 		}
+		bandCarry = Math.clamp(cur / 2, BAND_START_PX, maxPx);
 		gpuMs = (System.nanoTime() - t00) / 1e6; gpuBands = bands;
 	}
 
@@ -7744,7 +8112,7 @@ final class GpuTracer {
 		if (cap[s] > 0) { pl.release(pg[s], off[s], cap[s]); cap[s] = 0; }
 	}
 
-	/** Makes sure slot s owns a region big enough for `used` elements (with headroom). */
+	/** Makes sure slots owns a region big enough for `used` elements (with headroom). */
 	private void ensure(Pool pl, int[] pg, int[] off, int[] cap, int s, int used) throws Throwable {
 		if (used <= 0) { drop(pl, pg, off, cap, s); return; }
 		if (used <= cap[s] && cap[s] <= 3L * used + 256) return;
@@ -7755,11 +8123,16 @@ final class GpuTracer {
 		pg[s] = (int) (r >>> 32); off[s] = (int) r; cap[s] = want;
 	}
 
+	private final ArrayDeque<Integer> lightTodo = new ArrayDeque<>();
+	private boolean[] lightQueued = new boolean[0];
+	private long lightGap = 100;
+
 	private void resetSlots(int s, int w) throws Throwable {
 		if (lightJob != null) { lightJob.cancel(true); lightJob = null; }
 		for (LightReq r : lightReqs) r.f().cancel(true);
 		lightReqs.clear();
 		lReq = new int[s];
+		lightTodo.clear(); lightQueued = new boolean[s];
 		slots = s; ringW = w; needFull = true; syncCursor = 0;
 		nodePool.reset(); cellPool.reset();
 		nOff = new int[s]; nCap = new int[s]; nPg = new int[s];
@@ -7859,15 +8232,12 @@ final class GpuTracer {
 
 	private void updateLight(int s, boolean p, Octree o) {
 		if (!GPU_BLOCK_LIGHT) return;
-		final int id = lReq[s] = ++reqCounter;
-		if (!p || o == null || !o.mayGlow()) {
+		lReq[s] = ++reqCounter;
+		if (!p || o == null) {
 			if (lcache[s] != null) { lcache[s] = null; lightDirty = true; }
 			return;
 		}
-		final World wd = world;
-		final long kx = wd.kx[s], ky = wd.ky[s], kz = wd.kz[s];
-		final Octree snap = o.snapshot();
-		lightReqs.add(new LightReq(s, id, lightPool.submit(() -> buildLights(kx, ky, kz, snap))));
+		if (!lightQueued[s]) { lightQueued[s] = true; lightTodo.add(s); }
 	}
 
 	private static final AtomicReferenceArray<float[]> SHARED_LIGHT = new AtomicReferenceArray<>(256);
@@ -7880,6 +8250,47 @@ final class GpuTracer {
 			if (c == null) SHARED_LIGHT.set(id, c = lightClusters(o));
 		} else c = lightClusters(o);
 		return new ChunkLights(kx, ky, kz, c, c.length / 6);
+	}
+
+	private static int cellGroup(float[] c, int i) {
+		return (c[i * 6] >= 32f ? 1 : 0) | (c[i * 6 + 1] >= 32f ? 2 : 0) | (c[i * 6 + 2] >= 32f ? 4 : 0);
+	}
+
+	/** Merges the clusters of any 32-block cell that has more than cap into 8-block buckets (color sums are preserved). */
+	private static float[] capClusters(float[] c, int cap) {
+		final int n = c.length / 6;
+		final int[] cnt = new int[8];
+		for (int i = 0; i < n; i++) cnt[cellGroup(c, i)]++;
+		boolean over = false;
+		for (int g = 0; g < 8; g++) if (cnt[g] > cap) { over = true; break; }
+		if (!over) return c;
+		final float[] out = new float[n * 6];
+		int m = 0;
+		for (int i = 0; i < n; i++)
+			if (cnt[cellGroup(c, i)] <= cap) { System.arraycopy(c, i * 6, out, m, 6); m += 6; }
+		for (int g = 0; g < 8; g++) {
+			if (cnt[g] <= cap) continue;
+			final int gx = (g & 1) * 32, gy = ((g >> 1) & 1) * 32, gz = ((g >> 2) & 1) * 32;
+			final double[][] b = new double[64][];
+			for (int i = 0; i < n; i++) {
+				if (cellGroup(c, i) != g) continue;
+				final int k = Math.clamp(((int) (c[i * 6] - gx)) >> 3, 0, 3)
+						| Math.clamp(((int) (c[i * 6 + 1] - gy)) >> 3, 0, 3) << 2
+						| Math.clamp(((int) (c[i * 6 + 2] - gz)) >> 3, 0, 3) << 4;
+				double[] a = b[k];
+				if (a == null) a = b[k] = new double[7];
+				final double w = (double) c[i * 6 + 3] + c[i * 6 + 4] + c[i * 6 + 5] + 1e-9;
+				a[0] += w; a[1] += w * c[i * 6]; a[2] += w * c[i * 6 + 1]; a[3] += w * c[i * 6 + 2];
+				a[4] += c[i * 6 + 3]; a[5] += c[i * 6 + 4]; a[6] += c[i * 6 + 5];
+			}
+			for (double[] a : b) {
+				if (a == null) continue;
+				out[m] = (float) (a[1] / a[0]); out[m + 1] = (float) (a[2] / a[0]); out[m + 2] = (float) (a[3] / a[0]);
+				out[m + 3] = (float) a[4]; out[m + 4] = (float) a[5]; out[m + 5] = (float) a[6];
+				m += 6;
+			}
+		}
+		return Arrays.copyOf(out, m);
 	}
 
 	private static float[] lightClusters(Octree o) {
@@ -7912,7 +8323,7 @@ final class GpuTracer {
 			c[i + 3] = (float) a[4]; c[i + 4] = (float) a[5]; c[i + 5] = (float) a[6];
 			i += 6;
 		}
-		return c;
+		return capClusters(c, LC_CELL_CAP);
 	}
 
 	/** Must match hashSlot in the kernel exactly. */
@@ -7931,6 +8342,24 @@ final class GpuTracer {
 	}
 
 	private void pumpLights(long now) throws Throwable {
+		final World wd = world;
+		final long budgetEnd = System.nanoTime() + 1_500_000L;
+		while (System.nanoTime() < budgetEnd) {
+			final Integer q = lightTodo.poll();
+			if (q == null) break;
+			final int s = q;
+			if (s >= lightQueued.length) continue;
+			lightQueued[s] = false;
+			final int id = lReq[s] = ++reqCounter;
+			final Octree o = wd.present[s] ? wd.data[s] : null;
+			if (o == null || !o.mayGlow()) {
+				if (lcache[s] != null) { lcache[s] = null; lightDirty = true; }
+				continue;
+			}
+			final long kx = wd.kx[s], ky = wd.ky[s], kz = wd.kz[s];
+			final Octree snap = o.snapshot();
+			lightReqs.add(new LightReq(s, id, lightPool.submit(() -> buildLights(kx, ky, kz, snap))));
+		}
 		for (Iterator<LightReq> it = lightReqs.iterator(); it.hasNext();) {
 			final LightReq r = it.next();
 			if (!r.f().isDone()) continue;
@@ -7948,7 +8377,7 @@ final class GpuTracer {
 			try { applyLights(f.get()); }
 			catch (Exception e) { lightDirty = true; lastLightBuild = now; }
 		}
-		if (lightJob == null && lightDirty && now - lastLightBuild >= (lightOk ? 100 : 16)) {
+		if (lightJob == null && lightDirty && lightTodo.isEmpty() && now - lastLightBuild >= (lightOk ? lightGap : 16)) {
 			lightDirty = false;
 			lastLightBuild = now;
 			final ChunkLights[] snap = lcache.clone();
@@ -7958,7 +8387,7 @@ final class GpuTracer {
 	}
 
 	/** True while a GPU light table exists or is on its way, so the frame stays on the GPU instead of falling back to CPU lighting. */
-	boolean lightReady() { return lightOk || lightJob != null || !lightReqs.isEmpty(); }
+	boolean lightReady() { return lightOk || lightJob != null || !lightReqs.isEmpty() || !lightTodo.isEmpty(); }
 
 	private static LightTable computeLights(ChunkLights[] snap, long ccx, long ccy, long ccz) {
 		int total = 0, chunks = 0;
@@ -8012,6 +8441,7 @@ final class GpuTracer {
 		if (t == null) return;
 		if (t.total() == 0) { ltabMask = -1; lightOk = true; return; }
 		final int M = t.M(), total = t.total();
+		lightGap = Math.clamp(total / 800L, 100L, 1000L); // bigger table = rebuild less often
 		if (ltabCap < M || ltabCap > 8L * M) { free(bLtab); free(bLtabI); bLtab = buf(4L, 24L * M); bLtabI = buf(4L, 8L * M); ltabCap = M; argsDirty = true; }
 		if (lclCap < total || lclCap > 8L * total) { free(bLcl); bLcl = buf(4L, 24L * total); lclCap = total; argsDirty = true; }
 		up(bLtab, 0, t.key(), 0, 3 * M, J);
@@ -8073,6 +8503,7 @@ final class GpuTracer {
 		if (outPixels > 0) b += outPixels * 28L + 64 + ltabCap * 32 + lclCap * 24;
 		b += gridCap * 4L;
 		b += caveCap * 16L;
+		b += pCap * 24L;
 		return b;
 	}
 
@@ -8090,9 +8521,9 @@ final class GpuTracer {
 			nodePool.releaseAll(); cellPool.releaseAll();
 			free(bKey); free(bInfo); free(bAtlas); free(bCrack); free(bOut); free(bOpq); free(bGlow); free(bGrid);
 			free(bIp); free(bLp); free(bFp); free(dummy); free(gLift); free(gDens); free(gCaveA); free(gCaveB);
-			free(bLtab); free(bLtabI); free(bLcl); free(bCave);
+			free(bLtab); free(bLtabI); free(bLcl); free(bCave); free(bPin); free(bPout); free(gPerlin);
 			bKey = bInfo = bAtlas = bCrack = bOut = bOpq = bGlow = bGrid = bIp = bLp = bFp = dummy = gLift = gDens = gCaveA = gCaveB = bLtab = bLtabI = bLcl = null;
-			bCave = null; caveCap = 0; caveSeen = null; caveN = 0;
+			bCave = null; caveCap = 0; caveSeen = null; bPin = bPout = gPerlin = null; pCap = 0;
 			ltabCap = lclCap = 0; ltabMask = -1; lightOk = false;
 			slots = -1; outPixels = -1; gridCap = 0; genBytes = 0;
 			memReserved = memLive = 0;
@@ -8113,6 +8544,7 @@ final class GpuTracer {
 			for (int i = 0; i < a.length; i++) {
 				h.set(P, 0, a[i]);
 				ok((int) setArg.invoke(kernel, i, 8L, h), "clSetKernelArg");
+				if (pkernel != null) ok((int) setArg.invoke(pkernel, i, 8L, h), "clSetKernelArg");
 			}
 		}
 		argsDirty = false;
@@ -8131,8 +8563,8 @@ final class GpuTracer {
 	}
 
 	private void releaseCl() {
-		for (MemorySegment k : new MemorySegment[] { kernel, genDensK, genCaveK }) try { if (k != null) releaseKernel.invoke(k); } catch (Throwable _) { }
-		for (MemorySegment p : new MemorySegment[] { progMain, progGen }) try { if (p != null) releaseProgram.invoke(p); } catch (Throwable _) { }
+		for (MemorySegment k : new MemorySegment[] { kernel, pkernel, genDensK, genCaveK, genBiomeK }) try { if (k != null) releaseKernel.invoke(k); } catch (Throwable _) { }
+		for (MemorySegment p : new MemorySegment[] { progMain, progGen, progBiome }) try { if (p != null) releaseProgram.invoke(p); } catch (Throwable _) { }
 		for (MemorySegment q : new MemorySegment[] { queue, genQueue }) try { if (q != null) releaseQueue.invoke(q); } catch (Throwable _) { }
 		try { releaseContext.invoke(ctx); } catch (Throwable _) { }
 	}
@@ -8200,11 +8632,11 @@ final class GpuTracer {
 		up(bOpq, 0, o, 0, 256, ValueLayout.JAVA_BYTE);
 	}
 
-	// ---------- biome lattice for GPU fog ----------
-	/** Camera-relative biome samples, 16 blocks apart. Only newly visible samples are computed; uploaded when the camera crosses a cell. */
 	private void syncGrid(long pbx, long pbz, int R, int N) throws Throwable {
 		final long gcx = Math.floorDiv(pbx, 16L), gcz = Math.floorDiv(pbz, 16L);
 		if (gcx == lastGcx && gcz == lastGcz && R == lastR && seenGen == biomeGen) return;
+		if (N * N > gridCap) { free(bGrid); bGrid = buf(4L, (long) N * N * 4); gridCap = N * N; argsDirty = true; }
+		if (biomeOnGpu(gcx, gcz, R, N)) { lastGcx = gcx; lastGcz = gcz; lastR = R; seenGen = biomeGen; return; }
 		if (cacheN != N || seenGen != biomeGen) {
 			cacheN = N;
 			tagX = new long[N * N]; tagZ = new long[N * N]; cacheV = new float[N * N];
@@ -8224,7 +8656,6 @@ final class GpuTracer {
 				rel[rz * N + rx] = cacheV[idx];
 			}
 		}
-		if (N * N > gridCap) { free(bGrid); bGrid = buf(4L, (long) N * N * 4); gridCap = N * N; argsDirty = true; }
 		up(bGrid, 0, rel, 0, N * N, ValueLayout.JAVA_FLOAT);
 		lastGcx = gcx; lastGcz = gcz; lastR = R; seenGen = biomeGen;
 	}
@@ -8248,18 +8679,15 @@ final class GpuTracer {
 	}
 
 	private void syncCave(CaveFog.Field cf) throws Throwable {
-		if (cf == caveSeen) return;
+		if (cf == caveSeen || cf == null) return;
 		caveSeen = cf;
-		if (cf == null) { caveN = 0; return; }
 		final long cells = (long) cf.n * cf.n * cf.n;
 		if (caveCap < cells || caveCap > 4 * cells) { free(bCave); bCave = buf(4L, cells * 16); caveCap = cells; argsDirty = true; }
 		up(bCave, 0, cf.v, 0, cf.v.length, ValueLayout.JAVA_FLOAT);
-		caveN = cf.n;
 	}
 
 	// ---------- one frame ----------
 	private int run(boolean full) throws Throwable {
-		idleFreed = false;
 		if (trimRequested) { trimRequested = false; trimHostNow(); }
 		final int W = Render.w, H = Render.h, px = W * H;
 		if (px <= 0) return 0;
@@ -8306,6 +8734,7 @@ final class GpuTracer {
 		ip[30] = full ? packSites(pbx, pby, pbz) : 0;
 		ip[31] = ++frameNo;
 		final boolean lightOn = GPU_BLOCK_LIGHT && lightOk && ltabMask >= 0 && blockLightingEnabled && lightQ >= 1 && !Render.cls;
+		lightBusy = lightOn;
 		ip[32] = (int) (pbx & 31); ip[33] = (int) (pby & 31); ip[34] = (int) (pbz & 31);
 		ip[35] = lightOn ? 1 : 0; ip[36] = Nexus.blockLightDensity; ip[37] = ltabMask;
 		final CaveFog.Field cf = caveSeen;
@@ -8314,6 +8743,7 @@ final class GpuTracer {
 		ip[40] = caveOn ? (int) (cf.x0 - pbx) : 0;
 		ip[41] = caveOn ? (int) (cf.y0 - pby) : 0;
 		ip[42] = caveOn ? (int) (cf.z0 - pbz) : 0;
+		ip[43] = lightQ >= 2 ? 1 : 0;
 		lp[0] = pbx >> SHIFT; lp[1] = pby >> SHIFT; lp[2] = pbz >> SHIFT;
 		lp[3] = pbx >> 5; lp[4] = pby >> 5; lp[5] = pbz >> 5;
 		fp[0] = (float) Render.rpx; fp[1] = (float) Render.rpy; fp[2] = (float) Render.rpz;
@@ -8334,6 +8764,7 @@ final class GpuTracer {
 		up(bLp, 0, lp, 0, 6, J);
 		up(bFp, 0, fp, 0, 48, ValueLayout.JAVA_FLOAT);
 		dispatch(W, H);
+		if (wantDepth && lightParticles(pbx, pby, pbz)) partLitN = Particles.count;
 		final long bytes = (hovBase + 16 + (wantDepth ? px : 0)) * 4;
 		ok((int) readBuffer.invoke(queue, bOut, 1, 0L, bytes, stage, 0, MemorySegment.NULL, MemorySegment.NULL), "clEnqueueReadBuffer");
 		if (full) {
@@ -8464,7 +8895,7 @@ final class GpuTracer {
 			genBytes = n * n * 8L + total * 4L + 2L * cn * 4L;
 			for (String flags : new String[] { "", "-cl-opt-disable" }) { // second try: forbids any fused multiply-add
 				if (!buildGen(a, dev, d1, flags)) continue;
-				if (genSelfTest()) { genReady = true; System.out.println("GPU terrain generation ready (" + (flags.isEmpty() ? "default" : flags) + ")"); return; }
+				if (genSelfTest()) { genReady = true; System.out.println("GPU terrain generation ready (" + (flags.isEmpty() ? "default" : flags) + ")"); initBiome(a, dev, d1, flags); return; }
 			}
 			System.out.println("GPU generation off: results were not bit-identical to the CPU");
 		} catch (Throwable e) {
@@ -8513,6 +8944,47 @@ final class GpuTracer {
 		genGpu.set(0);
 		return true;
 	}
+
+	private static final String PARTICLE_KERNEL = """
+	__kernel void particleK(__global const int* n0, __global const int* n1, __global const int* n2, __global const int* n3,
+		                    __global const int* n4, __global const int* n5, __global const int* n6, __global const int* n7,
+		                    __global const ulong* c0, __global const ulong* c1, __global const ulong* c2, __global const ulong* c3,
+		                    __global const ulong* c4, __global const ulong* c5, __global const ulong* c6, __global const ulong* c7,
+		                    __global const long* skey, __global const int* sinfo, __global const int* atlas, __global const uchar* crack,
+		                    __global const int* ip, __global const long* lp, __global const float* fp, __global int* out,
+		                    __global const uchar* opq, __global const float* glow, __global const float* grid,
+		                    __global const long* ltab, __global const int* ltabI, __global const float* lcl, __global const float4* cg,
+		                    __global const int* pin, __global int* pout, const int count) {
+	  Pg pgs;
+	  pgs.n0 = n0; pgs.n1 = n1; pgs.n2 = n2; pgs.n3 = n3; pgs.n4 = n4; pgs.n5 = n5; pgs.n6 = n6; pgs.n7 = n7;
+	  pgs.c0 = c0; pgs.c1 = c1; pgs.c2 = c2; pgs.c3 = c3; pgs.c4 = c4; pgs.c5 = c5; pgs.c6 = c6; pgs.c7 = c7;
+	  const Pg* pg = &pgs;
+	  const int i = get_global_id(0);
+	  if (i >= count) return;
+	  const int rgb = pin[5 * i + 3];
+	  const float dist = as_float(pin[5 * i + 4]);
+	  const float px = pin[5 * i] + 0.5f, py = pin[5 * i + 1] + 0.5f, pz = pin[5 * i + 2] + 0.5f;
+	  const float3 base = (float3)(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f);
+	  const float4 fv = fogAt(px, py, pz, ip, fp, grid, cg);
+	  const float ft = fmin(1.0f, dist * fv.w / fp[16]);
+	  float3 lit = (float3)(0.78f);
+	  if (!ip[24]) {
+	    const float cv = fp[19];
+	    float open = 1.0f;
+	    if (cv > 0.5f) open = 0.0f;
+	    else if (ip[43] != 0 && dist < 64.0f) {
+	      PC pc; pc.cx = pc.cy = pc.cz = 0x7fffffff; pc.slot = -1; pc.nd = n0; pc.cl = c0;
+	      open = shadowRay(px, py, pz, 0.0f, -1.0f, 0.0f, 256.0f, fp[4], atlas, opq, &pc, PA) == 1 ? 0.0f : 1.0f;
+	    }
+	    const float sky = 0.78f + (0.035f - 0.78f) * cv;
+	    const float baseA = 0.18f + (0.045f - 0.18f) * cv;
+	    const float amb = baseA + (1.0f - baseA) * fmax(sky, 1.0f - cv);
+	    lit = (float3)(fp[23], fp[24], fp[25]) * amb + (float3)(fp[20], fp[21], fp[22]) * (0.45f * open);
+	    if (ip[35] != 0) lit += lightSum(px, py, pz, ip, lp, ltab, ltabI, lcl);
+	  }
+	  pout[i] = pack3(base * lit * (1.0f - ft) + fv.xyz * ft);
+	}
+	""";
 
 	private static final String GEN_KERNEL = """
 		#pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -8572,7 +9044,38 @@ final class GpuTracer {
 		}
 		""";
 
-	// ---------- the kernel ----------
+	private static final String BIOME_KERNEL = """
+	double pn(__global const double* P, double x, double y) {
+	  long xi = (long)floor(x), yi = (long)floor(y);
+	  double xd = x - (double)xi, yd = y - (double)yi, r = 0.0;
+	  for (int i = 0; i < 2; i++) {
+	    const int of = (int)((((xi + (yi << 4)) % 127L) + 127L) % 127L);
+	    const double rx = (1.0 - cos(xd * M_PI)) * 0.5, ry = (1.0 - cos(yd * M_PI)) * 0.5;
+	    double n1 = P[of];
+	    n1 += rx * (P[(of + 1) % 127] - n1);
+	    double n2 = P[(of + 16) % 127];
+	    n2 += rx * (P[(of + 17) % 127] - n2);
+	    r += n1 + ry * (n2 - n1);
+	    xi <<= 1; xd *= 2.0; yi <<= 1; yd *= 2.0;
+	    if (xd >= 1.0) { xi++; xd -= 1.0; }
+	    if (yd >= 1.0) { yi++; yd -= 1.0; }
+	  }
+	  return r;
+	}
+	__kernel void biomeK(__global const double* perlin, __global float* out, long gcx, long gcz, int R, int N, int t3) {
+	  const int gid = get_global_id(0);
+	  if (gid >= N * N) return;
+	  const int rz = gid / N, rx = gid - rz * N;
+	  const double wx = (double)(gcx + rx - R) * 16.0, wz = (double)(gcz + rz - R) * 16.0;
+	  double v = pn(perlin, wx / 512.0, wz / 512.0);
+	  if (t3) {
+	    const double m = sstep(0.7, 0.8, n3(wx / 2048.0, 0.0, wz / 2048.0, 0x6D));
+	    if (m > 0.0) v = v + (1.6 - v) * m;
+	  }
+	  out[gid] = (float)v;
+	}
+	""";
+
 	private static final String KERNEL = """
 		#define PBIT 0x40000000
 		#define PMASK 0x3FFFFFFF
@@ -9052,7 +9555,7 @@ final class Render implements Callable<Void> {
 	static final AtomicInteger next = new AtomicInteger();
 	static final double INF = Double.POSITIVE_INFINITY, EPS = 1e-4;
 	static float[] depth = new float[0];
-	static double xScale, yScale, shadowDist;
+	static double xScale, yScale, shadowDist, lastShadowDist = -1;
 	static int cachedWinW, cachedWinH;
 	static final int SHADOW_RANGE = 128;
 	static boolean[] opaque = new boolean[256];
@@ -9202,6 +9705,7 @@ final class Render implements Callable<Void> {
 			cachedWinH = wh;
 		}
 		shadowDist = Math.min(dist, SHADOW_RANGE);
+		if (shadowDist != lastShadowDist) { lastShadowDist = shadowDist; SHADOW.invalidate(); }
 		maxDist = dist;
 		marchDist = maxDist / (1.0 + 0.6 * Nexus.caveMix);  // fog is opaque by then (min density 1.0 outside, 1.6 in caves)
 		ceilY = Math.min(Nexus.topBound(), Nexus.userTopY); // nothing exists above this row
@@ -9951,7 +10455,7 @@ final class Render implements Callable<Void> {
 	}
 
 	private static final double[][] SKY_OFFSETS = { { 0, 0, 1 } }; // {dx, dz, weight}
-	private static final Cache SKY = new Cache(1 << 17), SHADOW = new Cache(1 << 17), AO = new Cache(1 << 18);
+	private static final Cache SKY = new Cache(1 << 17), SHADOW = new Cache(1 << 19), AO = new Cache(1 << 18);
 	private static int cacheWorld = -1, cacheStream = -1;
 	private boolean solidUnloaded; // set by solid() when a probe hit an unloaded chunk
 
@@ -10415,7 +10919,9 @@ final class Particles {
 		final double maxK = dist; // beyond the fog distance nothing is visible anyway
 		final double offX = oX - Render.pbx, offY = oY - Render.pby, offZ = oZ - Render.pbz; // origin relative to the camera block
 		final Render lr = !workers.isEmpty() ? workers.getFirst() : null;
-		if (lr != null) lr.beginParticleLight();
+		final boolean gpuLit = GpuTracer.partLitN == count;
+		final int[] litCols = GpuTracer.partLit;
+		if (lr != null && !gpuLit) lr.beginParticleLight();
 		for (int i = 0; i < count; i++) {
 			double rx = offX + pX[i] - Render.rpx, ry = offY + pY[i] - Render.rpy, rz = offZ + pZ[i] - Render.rpz;
 			double zc = rz * cyw + rx * syw, xc = rx * cyw - rz * syw;
@@ -10434,7 +10940,8 @@ final class Particles {
 			int y0 = Math.max(0, cy - hy), y1 = Math.min(h - 1, cy + hy);
 			float d = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
 			int col = color[i];
-			if (lr != null) col = lr.litParticle(col, oX + (long) Math.floor(pX[i]), oY + (long) Math.floor(pY[i]), oZ + (long) Math.floor(pZ[i]), d);
+			if (gpuLit) col = litCols[i];
+			else if (lr != null) col = lr.litParticle(col, oX + (long) Math.floor(pX[i]), oY + (long) Math.floor(pY[i]), oZ + (long) Math.floor(pZ[i]), d);
 			for (int yy = y0; yy <= y1; yy++) {
 				int row = yy * w;
 				for (int xx = x0; xx <= x1; xx++)
