@@ -64,7 +64,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	record GenJob(long cx, long cy, long cz, Pos3 key, Future<Octree> future, boolean features, boolean cached, int epoch) {}
 	static final double[] PERLIN = new double[perlinRes + 1];
 	static volatile byte[] hotbar = new byte[]{};
-	public static String VERSION = "2.6";
+	public static String VERSION = "2.6.1";
 	volatile static String hoveredType;
 	static final double[] light = new double[3], sunColor = new double[3], ambColor = new double[3], skyColor = new double[3];
 	static final double[] SUN_LOW = { 1, 0.5, 0 }, SUN_DAY = { 1, 1, 1 }, SUN_NIGHT = { 0.3, 0.3, 0.5 };
@@ -2587,6 +2587,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static final double TBASE = 160, TDIV = 24, TK = 10;
 	static final double MTN_H = 512, MTN_SCALE = 2048, MTN_LO = 0.7, MTN_HI = 0.8;
 
+	private static double unit(double v) {
+		return Double.isNaN(v) ? 0.0 : Math.clamp(v, 0.0, 1.0);
+	}
+
 	static double plainsAt(double wx, double wz) {
 		return smoothstep(0.58, 0.82, noise3(wx / 800.0, 0, wz / 800.0, 0x71));
 	}
@@ -2601,12 +2605,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return mountainRaw(wx, wz) >= MTN_LO - 0.06;
 	}
 
-	/** Blocks the terrain is raised at this column (0 .. MTN_H). */
 	static double mountainLift(double wx, double wz) {
 		double m = smoothstep(MTN_LO, MTN_HI, mountainRaw(wx, wz));
 		if (m <= 0) return 0;
-		double ridge = 1 - Math.abs(2 * noise3(wx / 450.0, 0, wz / 450.0, 0x6E) - 1); // ridged peaks
-		double detail = noise3(wx / 90.0, 0, wz / 90.0, 0x6F);
+		double ridge = unit(1 - Math.abs(2 * noise3(wx / 450.0, 0, wz / 450.0, 0x6E) - 1)); // ridged peaks
+		double detail = unit(noise3(wx / 90.0, 0, wz / 90.0, 0x6F));
 		return MTN_H * m * (0.30 + 0.60 * ridge * ridge + 0.10 * detail);
 	}
 
@@ -2629,7 +2632,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return noise3(wx / VALLEY_REGION, 0, wz / VALLEY_REGION, 0x7B) >= VALLEY_REGION_LO - 0.03;
 	}
 
-	/** How many blocks this column is lowered (0 .. VALLEY_MAX_DEPTH). */
 	static double valleyCut(double wx, double wz) {
 		final double m = valleyMask(wx, wz);
 		if (m <= 0) return 0;
@@ -2641,8 +2643,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final double d = Math.abs(n - 0.5) / Math.max(1e-7, Math.hypot(gx, gz));
 		if (d >= VALLEY_RIM_HALF) return 0;
 		final double profile = Math.clamp((VALLEY_RIM_HALF - d) / (VALLEY_RIM_HALF - VALLEY_FLOOR_HALF), 0.0, 1.0);
-		final double depth = VALLEY_MIN_DEPTH + (VALLEY_MAX_DEPTH - VALLEY_MIN_DEPTH) * noise3(wx / 700.0, 0, wz / 700.0, 0x7D);
-		return depth * profile * m;
+		final double depth = VALLEY_MIN_DEPTH + (VALLEY_MAX_DEPTH - VALLEY_MIN_DEPTH) * unit(noise3(wx / 700.0, 0, wz / 700.0, 0x7D));
+		final double cut = depth * profile * m;
+		return Double.isFinite(cut) ? Math.clamp(cut, 0.0, VALLEY_MAX_DEPTH) : 0;
 	}
 
 	static double terrainLift(double wx, double wz) { return mountainLift(wx, wz) - valleyCut(wx, wz); }
@@ -4085,6 +4088,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static volatile int editVer;
 
 	static void setBlock(long x, long y, long z, byte block) {
+		if (y == NO_POS) return;
 		final long cx = x >> SHIFT, cy = y >> SHIFT, cz = z >> SHIFT;
 		if (generating && !isHome(cx, cy, cz)) { defer(cx, cy, cz, x, y, z, block); return; }
 		final int s = world.slot(cx, cy, cz);
@@ -4430,7 +4434,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (button == 3 && !fill && Activator.useHeld()) return;
 		final long hx = hoveredX, hy = hoveredY, hz = hoveredZ;
 		final boolean has = hy != NO_POS;
-		final boolean emptyHand = hotbar[heldBlock] == AIR;      // captured first: placing your last block must not trigger the dynamite/emerald code below
+		final boolean emptyHand = hotbar[heldBlock] == AIR; // captured first: placing your last block must not trigger the dynamite/emerald code below
 		if (fill) {
 			if (has) {
 				if (button == 1) { x0 = hx; y0 = hy; z0 = hz; }
@@ -7142,6 +7146,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	/** Rejects farlands garbage (non-finite or out-of-band basin heights). */
 	private static boolean validHit(int t, double[] h) {
 		if (!Double.isFinite(h[0]) || !Double.isFinite(h[1]) || !Double.isFinite(h[2])) return false;
+		if (h[1] <= -1E9 || h[1] >= 1E9) return false;
 		return t >= 2 || (h[1] >= TBASE + 40 && h[1] <= BASIN_MAX_Y + 64);
 	}
 
