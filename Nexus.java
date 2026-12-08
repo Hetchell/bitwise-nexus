@@ -33,9 +33,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static final SplitDecimal worldSpawnX = new SplitDecimal(), worldSpawnY = new SplitDecimal(), worldSpawnZ = new SplitDecimal();
 	static volatile SplitDecimal[] hudPos = { new SplitDecimal(), new SplitDecimal(), new SplitDecimal() }; // EDT-safe snapshot
 	static double velX, velY, velZ, yaw = 0.5, pitch = -0.2, fov = 90, focal = 160, sinYaw, sinPitch, cosYaw, cosPitch, amp = 1, flight = 0.1, sensitivity = Math.PI / 1800;
-	volatile static boolean vSync = true, caves = true, terrain3D = true, degrees, lock, focus, inside, update = true, sprint, fly, fill, display = true, classic = true, xor, sprintRequest, freezeTime = false;
-	static volatile boolean mouseLookArmed = false, worldLoading = false;
+	static volatile boolean vSync = true, caves = true, terrain3D = true, degrees, lock, focus, inside, update = true, sprint, fly, fill, display = true, classic = true, xor, sprintRequest, freezeTime = false, mouseLookArmed = false, worldLoading = false;
 	static volatile int mouseButtonsDown = 0;
+	static final DoubleAdder lookDx = new DoubleAdder(), lookDy = new DoubleAdder();
 	static long worldLoadReadyAt = 0L;
 	public static byte scale = 1, detail = 1, option, heldBlock, reach = 5;
 	final static int SIZE = 64, SHIFT = 6, MASK = 63, VOL = SIZE * SIZE * SIZE;
@@ -49,9 +49,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	volatile static int dirX, dirY, dirZ, newDirX, newDirY, newDirZ;
 	static long activity = System.currentTimeMillis(), time, fps, frames, x0 = NO_POS, y0 = NO_POS, z0 = NO_POS, x1 = NO_POS, y1 = NO_POS, z1 = NO_POS, fpsTime = System.currentTimeMillis();
 	final static byte BLOCK_COUNT = 53, AXIS_X = 0, AXIS_Y = 1, AXIS_Z = 2, CROSS = 28, perlinRes = 127;
-	final static int MAGIC = 0x4E585341;    // "NXSA" (3 x 64-bit chunk keys)
-	final static int MAGIC_V9 = 0x4E585339; // legacy packed keys
-	final static int MAGIC_V8 = 0x4E585338; // legacy
+	final static int MAGIC = 0x4E585342;     // NXSB
+	final static int MAGIC_V10 = 0x4E585341; // NXSA
+	final static int MAGIC_V9 = 0x4E585339; // NXS9
+	final static int MAGIC_V8 = 0x4E585338; // NXS8
 	static final int SPWN_TAG = 0x5350574E, TELE_TAG = 0x54454C50;
 	static Pos3 homeKey;
 	static final LinkedHashMap<Pos3, Cold> chunkCache = new LinkedHashMap<>();
@@ -63,7 +64,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	record GenJob(long cx, long cy, long cz, Pos3 key, Future<Octree> future, boolean features, boolean cached, int epoch) {}
 	static final double[] PERLIN = new double[perlinRes + 1];
 	static volatile byte[] hotbar = new byte[]{};
-	public static String VERSION = "2.6-beta.5";
+	public static String VERSION = "2.6";
 	volatile static String hoveredType;
 	static final double[] light = new double[3], sunColor = new double[3], ambColor = new double[3], skyColor = new double[3];
 	static final double[] SUN_LOW = { 1, 0.5, 0 }, SUN_DAY = { 1, 1, 1 }, SUN_NIGHT = { 0.3, 0.3, 0.5 };
@@ -161,16 +162,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static final double AUTO_FOCAL_BASE = 90;
 	static final double AUTO_FOCAL_REFERENCE = 250;
 	static final double FOV_MIN = 1, FOV_MAX = 179;
-	static int fovWidth = -1;
+	static int fovWidth = -1, page;
+	static volatile boolean userFov, userScale;
 	static long lastChunkCleanup;
 	static double red = 0.3, green = 0.4, blue = 0.5;
-	static volatile boolean toggleFullscreenRequested;
+	static volatile boolean toggleFullscreenRequested, titleIdle;
 	static final String[] NAMES = new String[BLOCK_COUNT];
 	static final Color HOTBAR_BG = new Color(0x33, 0x33, 0x33, 0x7F).darker(), HOTBAR_BORDER = Color.gray.darker();
-	static int page;
-	static boolean titleIdle;
-	static final int MAX_LOAD_PER_PASS = 96;
-	static final int MAX_IN_FLIGHT = GEN_THREADS * 12;
+	static final int MAX_LOAD_PER_PASS = 96, MAX_IN_FLIGHT = GEN_THREADS * 12;
 	static final long INSTALL_BUDGET_NS = 3_000_000L; // max time per frame spent installing finished chunks
 	final static byte AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, BRICKS = 4, OAK_LOG = 5, LEAVES = 6, GLASS = 7,
 			SLATE = 8, DYNAMITE = 9, SNOW = 10, MAGMA = 11, SAND = 12, ICE = 13, TOPAZ = 14, EMERALD = 15,
@@ -182,7 +181,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			HEART_CRYSTAL = 48, REGEN_CRYSTAL = 49, HASTE_CRYSTAL = 50, MINOR_REGEN_CRYSTAL = 51, NUKE = 52;
 	static volatile int lightQ = 2;   // 0 basic, 1 AO + glow, 2 AO + skylight
 	static volatile boolean blockLightingEnabled = true;
-	private long lastBlockLightDensityKey;
 	static double caveMix;            // 0 = outside, 1 = deep underground (smoothed)
 	static final float[] GLOW = glow();
 	/** When enabled, every chunk is retained in the active .nexus save and restored before regeneration. */
@@ -256,11 +254,12 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static volatile boolean survival = false, createSurvival = false, dead = false, deathConfirm = false, leftDown = false;
 	static final int MAX_HEALTH = 5, INV_PAGES = 4, INV_SLOTS = 9, STACK_MAX = 99999;
 	static final long DAMAGE_COOLDOWN_MS = 500;
-	static final double FALL_SAFE = 10, FALL_EXTRA = 20; // 1 dmg at 10 blocks, +1 per extra 20
+	static final double FALL_SAFE_VEL = 0.25, FALL_EXTRA_VEL = 0.1, TOPAZ_JUMP = -0.2;
+	/** Safe impact speed shared by X and Z (walls). Walking is ~0.04, sprinting ~0.06, sprinting on ice ~0.10. */
+	static final double WALL_SAFE_VEL = 0.30;
 	static volatile int health = MAX_HEALTH;
 	static long lastDamageMs, lastRegenMs;
-	static double fallDist;
-	static volatile int countFontSize = 12;                     // stack-count font (cycled in General Settings)
+	static volatile int countFontSize = 12;
 	static BasicStroke hotbarStroke = new BasicStroke(3);
 	static final byte[][] invId = new byte[INV_PAGES][INV_SLOTS];
 	static final int[][] invCount = new int[INV_PAGES][INV_SLOTS];
@@ -417,15 +416,16 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		SwingUtilities.invokeLater(() -> frame.setCursor(Cursor.getDefaultCursor()));
 	}
 
-	private static void checkDamage(byte below, double vy0, boolean wasStuck) {
+	private static void checkDamage(byte below, double hitX, double hitY, double hitZ) {
 		if (!survival) return;
 		survivalBreakTick();
-		if (dead) { fallDist = 0; return; }
-		double dy = diff(y, prevY);
-		if (fly || wasStuck || dy < 0) fallDist = 0; else fallDist += dy;
-		if (vy0 > 0 && velY <= 0) {
-			if (fallDist >= FALL_SAFE) damage(1 + (int) ((fallDist - FALL_SAFE) / FALL_EXTRA));
-			fallDist = 0;
+		if (dead) return;
+		if (!fly) {
+			int dmg = 0;
+			if (hitY >= FALL_SAFE_VEL) dmg = 1 + (int) ((hitY - FALL_SAFE_VEL) / FALL_EXTRA_VEL);
+			final double hh = Math.max(hitX, hitZ);
+			if (hh >= WALL_SAFE_VEL) dmg = Math.max(dmg, 1 + (int) ((hh - WALL_SAFE_VEL) / FALL_EXTRA_VEL));
+			if (dmg > 0) damage(dmg);
 		}
 		if (below == MAGMA) damage(1);
 		long now = System.currentTimeMillis();
@@ -440,7 +440,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		flashUntil = 0;
 		for (int p = 0; p < INV_PAGES; p++) { Arrays.fill(invId[p], AIR); Arrays.fill(invCount[p], 0); }
 		health = Activator.maxHealth(); dead = false; deathConfirm = false; page = 0; heldBlock = 0;
-		fallDist = 0; lastDamageMs = System.currentTimeMillis(); leftDown = false;
+		lastDamageMs = System.currentTimeMillis(); leftDown = false;
 		resetBreak();
 	}
 
@@ -452,7 +452,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		for (int p = 0; p < INV_PAGES; p++) { System.arraycopy(ids[p], 0, invId[p], 0, INV_SLOTS); System.arraycopy(cnt[p], 0, invCount[p], 0, INV_SLOTS); }
 		health = Math.clamp(hp, 0, Activator.maxHealth());
 		dead = s && hp <= 0; deathConfirm = false; page = 0; heldBlock = 0;
-		fallDist = 0; lastDamageMs = System.currentTimeMillis(); leftDown = false;
+		lastDamageMs = System.currentTimeMillis(); leftDown = false;
 		resetBreak();
 		if (s) fly = false;
 	}
@@ -462,7 +462,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		flashUntil = 0;
 		flushDirty();
 		repairSavedSpawnIfBlocked();
-		health = Activator.maxHealth(); dead = false; deathConfirm = false; fallDist = 0; lastDamageMs = System.currentTimeMillis(); fly = false;
+		health = Activator.maxHealth(); dead = false; deathConfirm = false; lastDamageMs = System.currentTimeMillis(); fly = false;
 		resetBreak();
 		moveTo(copyOf(worldSpawnX), copyOf(worldSpawnY), copyOf(worldSpawnZ), true);
 		lock = true; mouseLookArmed = false;
@@ -553,7 +553,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	/** Lowest y (largest, +y is down) that a surface can reach, plus margin. Chunks deeper than this are invisible from afar. */
 	static long surfaceBottom() {
-		if (terrain3D) return (long) Math.ceil(TBASE + 0.5 * TK * Math.abs(amp) * TDIV) + 96;
+		if (terrain3D) return (long) Math.ceil(TBASE + 0.5 * TK * Math.abs(amp) * TDIV) + 96 + (long) VALLEY_MAX_DEPTH;
 		return (long) Math.ceil(Math.max(127 * amp, (127 + 100 * amp) * amp)) + 96;
 	}
 
@@ -1344,7 +1344,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		long nextStart = System.currentTimeMillis() + 60_000L;
 		while (true) {
 			try {
-				if (!musicEnabled) { musicVoice = null; musicState = "Music is off"; Thread.sleep(500); continue; }
+				if (!musicEnabled) { musicVoice = null; musicState = "Music is disabled"; Thread.sleep(500); continue; }
 				final int seq, req; final boolean stopped;
 				synchronized (MUSIC_LOCK) { seq = musicSeq; req = musicRequest; musicRequest = -1; stopped = musicStopped; }
 				final boolean manual = req >= 0;
@@ -1718,8 +1718,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 
 				if (paused || dialogOpen) {
-					// Keep menus/dialogs responsive while suspending simulation.
 					sigValid = false;
+					start = System.nanoTime();
 					if (musicUi) repaint();
 					try { Thread.sleep(80); } catch (InterruptedException _) { Thread.currentThread().interrupt(); }
 					continue;
@@ -1749,18 +1749,13 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 				ensureChunks();
 				cleanupOldChunks();
-				// Hold the player completely still until the destination chunk has loaded
-				// and had a brief settle period. This prevents gravity/movement from being
-				// applied against partially loaded terrain immediately after world load.
 				if (worldLoading) {
-					velX = velY = velZ = 0;
 					if (world.chunk(chunkOf(x), chunkOf(y), chunkOf(z)) != World.UNLOADED) {
 						if (worldLoadReadyAt == 0L) worldLoadReadyAt = System.currentTimeMillis() + 300L;
 						if (System.currentTimeMillis() >= worldLoadReadyAt) {
 							worldLoading = false;
 							worldLoadReadyAt = 0L;
 							prevX.set(x); prevY.set(y); prevZ.set(z);
-							velX = velY = velZ = 0;
 						}
 					} else worldLoadReadyAt = 0L;
 				}
@@ -1777,6 +1772,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 				updateHotbar();
 				handleKeys();
+				yaw += lookDx.sumThenReset() * sensitivity;
+				pitch -= lookDy.sumThenReset() * sensitivity;
 
 				if (pitch <= -Math.PI / 2)
 					pitch = -Math.PI / 2;
@@ -1971,6 +1968,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	static boolean computeIdle() {
 		long now = System.currentTimeMillis();
 		if (mouseButtonsDown > 0) activity = now;
+		synchronized (input) { if (!input.isEmpty()) activity = now; }
 		if (mainMenu) { activity = now; return minimized; }
 		return minimized || now - activity > 15000;
 	}
@@ -1987,6 +1985,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	}
 
 	private static void updateHotbar() {
+		if (survival && reach != 5) reach = 5; // block reach is not adjustable in survival
 		byte[] want = survival ? invId[page % INV_PAGES] : (xor ? XOR_PAGE : PAGES[page]);
 		if (hotbar != want)
 			hotbar = want;
@@ -2018,7 +2017,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (fill && fire(KeyEvent.VK_C, 250)) { copyMode = !copyMode; if (copyMode) replaceMode = false; }
 		if (fill && fire(KeyEvent.VK_R, 250)) { replaceMode = !replaceMode; if (replaceMode) copyMode = false; }
 		if (fire(KeyEvent.VK_F8, 500)) executeFill();
-		if (fire(KeyEvent.VK_F9, 150) && fire(KeyEvent.VK_0, 150)) toggleGamemode();
+		if (key(KeyEvent.VK_F9) && fire(KeyEvent.VK_0, 250)) toggleGamemode();
 		if (fire(KeyEvent.VK_F12, 300)) { gpuEnabled = !gpuEnabled; if (gpuEnabled) GpuTracer.retry(); say("GPU renderer " + (gpuEnabled ? "enabled" : "disabled")); }
 		if (!survival && fire(KeyEvent.VK_F, 200)) fly = !fly;
 		if (key(KeyEvent.VK_G)) outline();
@@ -2031,7 +2030,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	/** Flips creative <-> survival in place (inventory and upgrades are kept). */
 	static void toggleGamemode() {
-		dead = false; deathConfirm = false; leftDown = false; fallDist = 0; page = 0; heldBlock = 0;
+		dead = false; deathConfirm = false; leftDown = false; page = 0; heldBlock = 0;
 		resetBreak();
 		if (survival) { survival = false; say("Gamemode set to Creative"); }
 		else {
@@ -2118,10 +2117,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	// ------------------------------------------------------------------ physics
 
 	private static void tick(long now) {
-		if (worldLoading) {
-			velX = velY = velZ = 0;
-			return; // no gravity, input movement, or collision resolution during world load
-		}
+		if (worldLoading) return; // hold everything (including a freshly loaded velocity) until the world is ready
 		if (!freezeTime) time++;
 		if (survival) fly = false;
 		double tau = Math.PI * 2;
@@ -2182,8 +2178,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 			}
 		}
-		if (below == TOPAZ && velY <= 0)
-			velY = -0.2;
 		if (below == ICE) {
 			velX *= 1.27;
 			velZ *= 1.27;
@@ -2192,7 +2186,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			velZ *= 0.79;
 		}
 
-		final double vy0 = velY;
+		double hitX = 0, hitY = 0, hitZ = 0;
 		final boolean wasStuck = collides();
 		if (wasStuck) {
 			// Embedded by something external (teleport, generation...): carve free, don't move.
@@ -2215,10 +2209,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				shift(z, dZ);
 				if (collides()) { // tested at the real new position, so no rounding mismatch
 					x.set(BACK_X); y.set(BACK_Y); z.set(BACK_Z);
+					if (axis == 0) hitZ = Math.abs(velZ);       // axis 0 moves Z
+					else if (axis == 1) hitX = Math.abs(velX);  // axis 1 moves X
+					else hitY = Math.abs(velY);                 // axis 2 moves Y, up or down
 					if (axis != AXIS_Z)
 						continue;
 					if (key(KeyEvent.VK_SPACE) && velY > 0) {
-						velY = -0.1;
+						// The block we just hit decides the jump, not whatever is within 0.05 of the player.
+						velY = topazUnderFeet(1.45 + dY) ? TOPAZ_JUMP : -0.1;
 						break;
 					}
 					velY = 0;
@@ -2226,11 +2224,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				}
 			}
 		}
-
 		double dxMoved = diff(x, prevX), dzMoved = diff(z, prevZ);
 		double moved = (dxMoved == 0.0 && dzMoved == 0.0) ? 0.0 : Math.hypot(dxMoved, dzMoved);
 		if (kbX != 0 || kbY != 0 || kbZ != 0) {
-			if (kbX != 0 && Math.abs(dxMoved) < Math.abs(velX) * 0.25) kbX = 0; // hit a wall
+			if (kbX != 0 && Math.abs(dxMoved) < Math.abs(velX) * 0.25) kbX = 0;
 			if (kbZ != 0 && Math.abs(dzMoved) < Math.abs(velZ) * 0.25) kbZ = 0;
 			kbX *= KB_DECAY; kbY *= KB_DECAY; kbZ *= KB_DECAY;
 			if (Math.abs(kbX) < 1e-4) kbX = 0;
@@ -2240,7 +2237,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		step(fly ? AIR : below, moved);
 		Particles.sprintTrail(fly ? AIR : below, moved);
 		Particles.update();
-		checkDamage(below, vy0, wasStuck);
+		checkDamage(below, hitX, hitY, hitZ);
 	}
 
 	private static final SplitDecimal BACK_X = new SplitDecimal(), BACK_Y = new SplitDecimal(), BACK_Z = new SplitDecimal(); // main thread only
@@ -2261,6 +2258,21 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return intersectsPlayer(NO_POS, NO_POS, NO_POS);
 	}
 
+	private static boolean topazUnderFeet(double depth) {
+		final long my = blockAt(y, depth);
+		for (byte c = 8; c < 12; c++)
+			if (getBlock(blockAt(x, (c & 1) * 0.6 - 0.3), my, blockAt(z, (c >> 1 & 1) * 0.6 - 0.3)) == TOPAZ) return true;
+		return false;
+	}
+
+	static final double MTN_ICE_Y0 = 240, MTN_ICE_Y1 = 320;
+	private static boolean mountainIce(long wx, long wy, long wz) {
+		final double dispY = -(double) wy; // +y is down internally
+		if (dispY <= MTN_ICE_Y0) return false;
+		final double p = smoothstep(MTN_ICE_Y0, MTN_ICE_Y1, dispY);
+		return p >= 1.0 || hash3((int) wx, (int) wy, (int) wz, 0x74) < p;
+	}
+
 	// ------------------------------------------------------------------ world generation
 
 	private static Octree columnChunk(long cx, long cy, long cz) {
@@ -2274,9 +2286,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	/** First y (top-down) where the density field is solid. Step grows with the range, so cost stays bounded at any amplitude. */
 	static long solidTop3D(long bx, long bz) {
-		final double half = 0.5 * TK * Math.abs(amp) * TDIV;
-		final double lift = mountainLift(bx, bz), plains = plainsAt(bx, bz);
-		final long lo = (long) Math.floor(TBASE - half - lift) - 1, hi = (long) Math.ceil(TBASE + half) + 1;
+		final double half = 0.5 * TK * Math.abs(amp) * TDIV, lift = terrainLift(bx, bz), plains = plainsAt(bx, bz);
+		final long lo = (long) Math.floor(TBASE - half - lift) - 1, hi = (long) Math.ceil(TBASE + half + Math.max(0, -lift)) + 1;
 		final long step = Math.clamp((hi - lo) / 16384, 4L, 4096L);
 		for (long yy = lo; yy <= hi; yy += step)
 			if (density(bx, yy, bz, plains, lift) > 0) {
@@ -2340,12 +2351,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	}
 
 	private static synchronized void spawn() {
-		// Always determine a new world's spawn height with flight disabled.
-		// This must happen before groundY() inspects the terrain column.
 		fly = false;
 		Random rand = new Random();
-		int spawnX = rand.nextInt(65536) - 32768;
-		int spawnZ = rand.nextInt(65536) - 32768;
+		int spawnX = rand.nextInt(131072) - 65536;
+		int spawnZ = rand.nextInt(131072) - 65536;
 		x.setValue(spawnX + 0.5);
 		z.setValue(spawnZ + 0.5);
 		groundY(floorOf(x), floorOf(z)); // estimate; refined from real blocks once the chunks exist
@@ -2522,7 +2531,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final long[] cand = CAND;
 		final double fx = cosPitch * sinYaw, fy = -sinPitch, fz = cosPitch * cosYaw;
 		final long bottom = surfaceBottom();
-		final long airLimit = Math.min(topBound(), userTopY) - 160;
+		final long airLimit = Math.min(topBound(), userTopY) - 320;
 		int m = 0, instant = 0, firstOpen = -1;
 		long bound16 = Long.MAX_VALUE;
 		boolean cut = false;
@@ -2601,6 +2610,43 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		return MTN_H * m * (0.30 + 0.60 * ridge * ridge + 0.10 * detail);
 	}
 
+	// ---- Valleys: rare, long, steep-walled ravines (the opposite of a mountain) ----
+	static final double VALLEY_MIN_DEPTH = 100, VALLEY_MAX_DEPTH = 300;   // blocks below the normal surface
+	static final double VALLEY_FLOOR_HALF = 2, VALLEY_RIM_HALF = 37.5;    // half-widths: ~4 wide floor, ~75 wide opening
+	static final double VALLEY_SCALE = 900;                               // bigger = longer, lazier bends
+	static final double VALLEY_REGION = 5000;                             // size of the regions that can hold valleys
+	static final double VALLEY_REGION_LO = 0.80, VALLEY_REGION_HI = 0.85; // raise both to make valleys rarer
+
+	/** 0 outside valley regions, 1 inside. Never overlaps mountain regions. */
+	static double valleyMask(double wx, double wz) {
+		final double m = smoothstep(VALLEY_REGION_LO, VALLEY_REGION_HI, noise3(wx / VALLEY_REGION, 0, wz / VALLEY_REGION, 0x7B));
+		if (m <= 0) return 0;
+		return m * (1 - smoothstep(MTN_LO - 0.1, MTN_LO, mountainRaw(wx, wz)));
+	}
+
+	/** Cheap chunk-level test (the region noise is very smooth, 0.03 of margin covers a chunk). */
+	static boolean valleyNear(double wx, double wz) {
+		return noise3(wx / VALLEY_REGION, 0, wz / VALLEY_REGION, 0x7B) >= VALLEY_REGION_LO - 0.03;
+	}
+
+	/** How many blocks this column is lowered (0 .. VALLEY_MAX_DEPTH). */
+	static double valleyCut(double wx, double wz) {
+		final double m = valleyMask(wx, wz);
+		if (m <= 0) return 0;
+		final double s = VALLEY_SCALE, h = 12;
+		final double n = noise3(wx / s, 0, wz / s, 0x7C);
+		final double gx = (noise3((wx + h) / s, 0, wz / s, 0x7C) - noise3((wx - h) / s, 0, wz / s, 0x7C)) / (2 * h);
+		final double gz = (noise3(wx / s, 0, (wz + h) / s, 0x7C) - noise3(wx / s, 0, (wz - h) / s, 0x7C)) / (2 * h);
+		// The valley follows the n = 0.5 contour line; dividing by the gradient turns "distance in noise" into blocks.
+		final double d = Math.abs(n - 0.5) / Math.max(1e-7, Math.hypot(gx, gz));
+		if (d >= VALLEY_RIM_HALF) return 0;
+		final double profile = Math.clamp((VALLEY_RIM_HALF - d) / (VALLEY_RIM_HALF - VALLEY_FLOOR_HALF), 0.0, 1.0);
+		final double depth = VALLEY_MIN_DEPTH + (VALLEY_MAX_DEPTH - VALLEY_MIN_DEPTH) * noise3(wx / 700.0, 0, wz / 700.0, 0x7D);
+		return depth * profile * m;
+	}
+
+	static double terrainLift(double wx, double wz) { return mountainLift(wx, wz) - valleyCut(wx, wz); }
+
 	/** Biome noise with mountain regions pulled into the snowy range (1.4..1.85). */
 	static double biomeAt(double wx, double wz) {
 		double v = noise(wx / 512.0, wz / 512.0);
@@ -2653,10 +2699,13 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		float[] g = GEN_G.get();
 		double[] lift = GEN_LIFT.get();
 		double maxLift = 0;
-		if (mountainNear(baseX + SIZE / 2.0, baseZ + SIZE / 2.0)) {
+		final boolean mtnNear = mountainNear(baseX + SIZE / 2.0, baseZ + SIZE / 2.0);
+		final boolean valNear = valleyNear(baseX + SIZE / 2.0, baseZ + SIZE / 2.0);
+		if (mtnNear || valNear) {
 			for (int gz = 0; gz < n; gz++)
 				for (int gx = 0; gx < n; gx++) {
-					double l = mountainLift(baseX + gx * CAVE_STEP, baseZ + gz * CAVE_STEP);
+					final double qx = baseX + gx * CAVE_STEP, qz = baseZ + gz * CAVE_STEP;
+					final double l = (mtnNear ? mountainLift(qx, qz) : 0) - (valNear ? valleyCut(qx, qz) : 0);
 					lift[gz * n + gx] = l;
 					if (l > maxLift) maxLift = l;
 				}
@@ -2664,7 +2713,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final boolean nearMtn = maxLift > 0;
 		if (baseY + SIZE - 1 < TBASE - half - maxLift)
 			return null; // entirely above the highest terrain in this chunk
-		if (baseY - 8 >= TBASE + half) {
+		if (baseY - 8 >= TBASE + half + (valNear ? VALLEY_MAX_DEPTH : 0)) {
 			byte u = uniformLayer(baseY - TBASE, baseY + SIZE - 1 - TBASE);
 			if (u != AIR) {
 				byte[] solid = denseBuf();
@@ -2706,8 +2755,10 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 					b2 = layer2(baseX + lx, wz);
 					if (data == null)
 						data = denseBuf();
-					for (int ly = 0; ly < SIZE; ly++)
-						data[lx | (ly << SHIFT) | (lz << 2 * SHIFT)] = layerBlock(baseY + ly - TBASE, b1, b2, (int) (baseX + lx), (int) (baseY + ly), (int) wz);
+					for (int ly = 0; ly < SIZE; ly++) {
+						byte blk = layerBlock(baseY + ly - TBASE, b1, b2, (int) (baseX + lx), (int) (baseY + ly), (int) wz);
+						data[lx | (ly << SHIFT) | (lz << 2 * SHIFT)] = blk;
+					}
 					continue;
 				}
 				boolean biomeSet = false;
@@ -2740,12 +2791,13 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 							else if (isAutumnForest(baseX + lx, wz, val)) top = AUTUMN_GRASS;
 						}
 						byte tp = top, sb = sub;
-						if (colLift > 1) { // mountain: stone patches fade in, then snow fades in on top
-							double alt = TBASE - (baseY + ly) + wob; // blocks above the base level
+						if (colLift > 1) {
+							double alt = TBASE - (baseY + ly) + wob;
 							double snowP = smoothstep(0.38 * MTN_H, 0.52 * MTN_H, alt);
 							double rockP = smoothstep(0.20 * MTN_H, 0.34 * MTN_H, alt);
 							int hx = (int) (baseX + lx), hy = (int) (baseY + ly), hz = (int) wz;
-							if (hash3(hx, hy, hz, 0x72) < snowP) tp = sb = SNOW;
+							if (mountainIce(hx, hy, hz)) tp = sb = ICE;
+							else if (hash3(hx, hy, hz, 0x72) < snowP) tp = sb = SNOW;
 							else if (hash3(hx, hy, hz, 0x73) < rockP) tp = sb = STONE;
 						}
 						block = run == 1 ? tp : sb;
@@ -2757,8 +2809,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 						}
 						block = layerBlock(baseY + ly - TBASE, b1, b2, (int) (baseX + lx), (int) (baseY + ly), (int) wz);
 					}
-					if (data == null)
-						data = denseBuf();
+					if (data == null) data = denseBuf();
 					data[lx | (ly << SHIFT) | (lz << 2 * SHIFT)] = block;
 				}
 			}
@@ -2906,6 +2957,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private static final int[] CB_ORDER = { CB_CRYSTAL, CB_OBSIDIAN, CB_BASALT, CB_SNOW, CB_MOSS }; // priority
 	private static final byte[] CB_BLOCK = { AIR, MOSS, SNOW, OBSIDIAN, ASH, BASALT };
 	static final double BASIN_MAX_Y = 800, CRYSTAL_MAX_Y = 5000, OBSIDIAN_MAX_Y = 10000, BASALT_MAX_Y = 20000;
+	// Cave biome noise scale (blocks) and threshold. Zone size is proportional to the scale.
+	// Raising a threshold makes that biome rarer; raising a scale makes it bigger.
+	static final double OBS_SCALE = 550, OBS_THRESH = 0.78;
+	static final double CRY_SCALE = 900, CRY_THRESH = 0.76, CRY_CORE_THRESH = 0.78;
+	static final double BAS_SCALE = 700, BAS_THRESH = 0.84;
 
 	private static double mossBand(double y) {
 		return smoothstep(MOSS_Y0, MOSS_Y1, y) * (1 - smoothstep(MOSS_Y2, MOSS_Y3, y));
@@ -2938,9 +2994,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				double snowRegion = smoothstep(1.36, 1.44, noise(wx / 512.0, wz / 512.0));
 				return band * snowRegion * smoothstep(0.5, 0.7, noise3(wx / 160.0, cy / 90.0, wz / 160.0, 0x4E));
 			}
-			case CB_OBSIDIAN: return hardZone(wx, cy, wz, 0x4F, 80.0, 0.78, OBSIDIAN_MAX_Y); // rarer
-			case CB_CRYSTAL:  return hardZone(wx, cy, wz, 0x50, 135.0, 0.76, CRYSTAL_MAX_Y); // slightly broader crystal-cave regions
-			case CB_BASALT:  return hardZone(wx, cy, wz, 0x51, 96.0, 0.84, BASALT_MAX_Y); // very rare magma caves
+			case CB_OBSIDIAN: return hardZone(wx, cy, wz, 0x4F, OBS_SCALE, OBS_THRESH, OBSIDIAN_MAX_Y);
+			case CB_CRYSTAL:  return hardZone(wx, cy, wz, 0x50, CRY_SCALE, CRY_THRESH, CRYSTAL_MAX_Y);
+			case CB_BASALT:   return hardZone(wx, cy, wz, 0x51, BAS_SCALE, BAS_THRESH, BASALT_MAX_Y);
 		}
 		return 0;
 	}
@@ -2952,9 +3008,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	/** Same value as zoneWeight(), but the "is this cell in the magma layer" test is supplied (it only depends on the column). */
 	private static double zoneWeightCell(int biome, double wx, double cy, double wz, boolean magmaLayer) {
         return switch (biome) {
-            case CB_OBSIDIAN -> magmaLayer && cy <= OBSIDIAN_MAX_Y ? hardNoise(wx, cy, wz, 0x4F, 80.0, 0.78) : 0;
-            case CB_CRYSTAL -> magmaLayer && cy <= CRYSTAL_MAX_Y ? hardNoise(wx, cy, wz, 0x50, 135.0, 0.76) : 0;
-            case CB_BASALT -> magmaLayer && cy <= BASALT_MAX_Y ? hardNoise(wx, cy, wz, 0x51, 96.0, 0.84) : 0;
+			case CB_OBSIDIAN -> magmaLayer && cy <= OBSIDIAN_MAX_Y ? hardNoise(wx, cy, wz, 0x4F, OBS_SCALE, OBS_THRESH) : 0;
+			case CB_CRYSTAL -> magmaLayer && cy <= CRYSTAL_MAX_Y ? hardNoise(wx, cy, wz, 0x50, CRY_SCALE, CRY_THRESH) : 0;
+			case CB_BASALT -> magmaLayer && cy <= BASALT_MAX_Y ? hardNoise(wx, cy, wz, 0x51, BAS_SCALE, BAS_THRESH) : 0;
             default -> zoneWeight(biome, wx, cy, wz);
         };
 	}
@@ -2971,7 +3027,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		double wx = x + 0.5, cy = y + 0.5, wz = z + 0.5;
 		if (cy > CRYSTAL_MAX_Y || inMagma(wx, cy, wz))
 			return false;
-		return noise3(wx / 135.0, cy / (135.0 * 0.6), wz / 135.0, 0x50) >= 0.84;
+		return noise3(wx / CRY_SCALE, cy / (CRY_SCALE * 0.6), wz / CRY_SCALE, 0x50) >= CRY_CORE_THRESH;
 	}
 
 	private static boolean replaceable(int biome, byte cur) {
@@ -3604,6 +3660,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		// The centre is jittered so the whole footprint stays inside this cell.
 		long ax = gx * PYR_CELL + PYR_H + (long) (hash3(ix, 0, iz, 0x9A7B) * (PYR_CELL - 2 * PYR_H));
 		long az = gz * PYR_CELL + PYR_H + (long) (hash3(ix, 0, iz, 0x9A7C) * (PYR_CELL - 2 * PYR_H));
+		if (valleyMask(ax, az) > 0) return NO_PYRAMID; // no pyramids in valley regions
 		final double gap2 = (double) PYR_MENGER_GAP * PYR_MENGER_GAP;
 		for (long mx = Math.floorDiv(ax - PYR_MENGER_GAP, (long) MENGER_CELL); mx <= Math.floorDiv(ax + PYR_MENGER_GAP, (long) MENGER_CELL); mx++)
 			for (long mz = Math.floorDiv(az - PYR_MENGER_GAP, (long) MENGER_CELL); mz <= Math.floorDiv(az + PYR_MENGER_GAP, (long) MENGER_CELL); mz++) {
@@ -3644,14 +3701,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	// ---- Surface Menger sponges ----
 	// Candidates are world-grid aligned, so each intersecting chunk independently generates its own slice.
 	static final int MENGER_CELL = 768;
-	private static final int MENGER_MAX_SIZE = 81;
+	private static final int MENGER_MAX_SIZE = 243;
 
 	private static long mengerSurfaceY(long wx, long wz) {
 		if (!terrain3D) return terrainHeight(wx, wz);
 		double half = 0.5 * TK * Math.abs(amp) * TDIV;
-		double lift = mountainLift(wx, wz), plains = plainsAt(wx, wz);
+		double lift = terrainLift(wx, wz), plains = plainsAt(wx, wz);
 		long lo = (long) Math.floor(TBASE - half - lift) - 2;
-		long hi = (long) Math.ceil(TBASE + half) + 2;
+		long hi = (long) Math.ceil(TBASE + half + Math.max(0, -lift)) + 2;
 		for (int i = 0; i < 64 && hi - lo > 1; i++) {
 			long mid = lo + (hi - lo) / 2;
 			if (density(wx, mid, wz, plains, lift) > 0) hi = mid; else lo = mid;
@@ -3682,6 +3739,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		int ix = (int) gx, iz = (int) gz;
 		long ax = gx * MENGER_CELL + 32 + (long) (hash3(ix, 0, iz, 0x4D5351) * (MENGER_CELL - 64));
 		long az = gz * MENGER_CELL + 32 + (long) (hash3(ix, 0, iz, 0x4D5352) * (MENGER_CELL - 64));
+		if (valleyMask(ax, az) > 0) return new MengerSite(gx, gz);
 		double plains = plainsAt(ax, az);
 		double terrainRoll = hash3(ix, 0, iz, 0x4D5353);
 		if (plains < 0.65 ? terrainRoll > 0.50 : terrainRoll > 0.72) return new MengerSite(gx, gz); // cheap reject first
@@ -3692,7 +3750,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 						Math.abs(mengerSurfaceY(ax - 12, az + 12) - mengerSurfaceY(ax + 12, az - 12))));
 		if (plains < 0.65 ? slope > 32 : slope > 14) return new MengerSite(gx, gz);
 		double iterRoll = hash3(ix, 0, iz, 0x4D5354);
-		int size = iterRoll < 0.60 ? 9 : iterRoll < 0.90 ? 27 : 81;
+		int size = iterRoll < 0.01 ? 243 : iterRoll < 0.60 ? 9 : iterRoll < 0.90 ? 27 : 81;
 		byte block = new Random(World.seed(gx, 0, gz) ^ 0x4D454E474552L).nextBoolean() ? BRICKS : OAK_PLANKS;
 		return new MengerSite(gx, gz, ax, az, mengerSurfaceY(ax, az), size, block);
 	}
@@ -3763,7 +3821,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			return;
 		if (terrain3D) {
 			double half = 0.5 * TK * Math.abs(amp) * TDIV;
-			if (baseY + SIZE < TBASE - half - 32 || baseY > TBASE + half + 32)
+			if (baseY + SIZE < TBASE - half - 32 || baseY > TBASE + half + VALLEY_MAX_DEPTH + 32)
 				return;
 		}
 
@@ -3797,13 +3855,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			if (getBlock(tx, yy, tz) != AIR)
 				return;
 
-		buildAutumnTree(tx, ty, tz, th, r);
+		final boolean oak = hash3((int) tx, 0, (int) tz, 0xA07) < 0.5;
+		buildAutumnTree(tx, ty, tz, th, r, oak);
 	}
 
-	private static void buildAutumnTree(long x, long terrainY, long z, int h, Random rand) {
-		// Birch trunk
+	private static void buildAutumnTree(long x, long terrainY, long z, int h, Random rand, boolean oak) {
+		final byte log = oak ? OAK_LOG : BIRCH_LOG;
 		for (long yy = terrainY - 1; yy >= terrainY - h; yy--) {
-			setBlock(x, yy, z, BIRCH_LOG);
+			setBlock(x, yy, z, log);
 			byte under = getBlock(x, yy + 1, z);
 			if (under == GRASS || under == AUTUMN_GRASS)
 				setBlock(x, yy + 1, z, DIRT);
@@ -3852,7 +3911,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 							for (long dz = 0; dz < 2 && z + dz < z2; dz++) {
 								// Preserve trunks: canopy generation must never overwrite birch logs.
 								long bx = x + dx, by = y + dy, bz = z + dz;
-								if (getBlock(bx, by, bz) != BIRCH_LOG && getBlock(bx, by, bz) == AIR)
+								if (getBlock(bx, by, bz) == AIR)
 									setBlock(bx, by, bz, leaf);
 							}
 						}
@@ -4379,7 +4438,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			}
 		} else if (has) {
 			if (button == 1) {
-				if (!survival) {                                 // survival breaking is hold-to-break, see survivalBreakTick()
+				if (!survival) { // survival breaking is hold-to-break, see survivalBreakTick()
 					block(getBlock(hx, hy, hz), 0, hx, hy, hz);
 					Particles.burst(hx, hy, hz, getBlock(hx, hy, hz));
 					setBlock(hx, hy, hz, AIR);
@@ -4387,7 +4446,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			} else if (button == 3 && !(survival && emptyHand)) {
 				long px = hx + dirX, py = hy + dirY, pz = hz + dirZ;
 				byte placed = hotbar[heldBlock];
-				if (placed == AIR || !intersectsPlayer(px, py, pz)) {
+				if (placed != AIR && getBlock(px, py, pz) == AIR && !intersectsPlayer(px, py, pz)) {
 					setBlock(px, py, pz, placed);
 					block(placed, 1, px, py, pz);
 					if (survival) consumeHeld();
@@ -4967,11 +5026,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		drawMessage(g2d, sc);
 		if (option == 0 && guiEnabled) {
 			g2d.setColor(Color.red);
-			if (vSync) {
-				ln(g2d, fps + " FPS (VSync)");
-			} else {
-				ln(g2d, fps + " FPS");
-			}
+			final String tag = titleIdle ? (vSync ? " (VSync, inactive)" : " (inactive)") : (vSync ? " (VSync)" : "");
+			ln(g2d, fps + " FPS" + tag);
 			SplitDecimal[] p = hudPos;
 			g2d.setColor(Color.yellow);
 			ln(g2d, "X: " + SplitDecimal.fmt3(p[0], false));
@@ -5007,11 +5063,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				ln(g2d, "Looking at " + posStr(hoveredX, hoveredY, hoveredZ) + " : " + hoveredType);
 		} else if (option == 2 && controlsUIEnabled) {
 			g2d.setColor(Color.white);
-			ln(g2d, "Bitwise Nexus " + VERSION + ", made on December 2, 2026");
+			ln(g2d, "Bitwise Nexus " + VERSION + ", made on December 8, 2026");
 			g2d.setColor(Color.red);
 			ln(g2d, "Interface controls: F1 to hide all, F3 toggles HUD, F4 toggles controls HUD");
 			g2d.setColor(Color.yellow);
-			ln(g2d, "Original code from TheSunCat's Minecraft4k-Reversed, heavily modified by hypernebulae!");
+			ln(g2d, "Original code from TheSunCat's Minecraft4k-Reversed, mostly rewritten by hypernebulae!");
 			g2d.setColor(Color.green);
 			ln(g2d, "Move: WASD");
 			ln(g2d, "Jump: Space - Sprint: Ctrl");
@@ -5711,9 +5767,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			reloadChunks(false);
 			spawn(); // chooses fresh random X/Z, then computes Y from this world's terrain
 			yaw = 0; pitch = 0;
-			needGround = false; time=0; velX=velY=velZ=0;
+			needGround = false; time=0; freezeTime = false; velX=velY=velZ=0;
 			worldSpawnX.set(x); worldSpawnY.set(y); worldSpawnZ.set(z);
-			activeSaveFile=target; persistentStorage=true; lastPersistentSave=System.currentTimeMillis();
+			activeSaveFile=target; persistentStorage=true; lastPersistentSave=System.currentTimeMillis(); lastSavedWorldVer=editVer;
 			fly = false;
 			lock=true; focus=true; frame.setCursor(hidden); center();
 			doSave(target); frontMessage = ""; frontScreen=0;
@@ -5753,9 +5809,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		}
 		if(frontScreen!=2)return;
 		String value=createWorldName; int a=Math.min(createNameCaret,createNameAnchor), b=Math.max(createNameCaret,createNameAnchor);
-		if(ctrl&&code==KeyEvent.VK_A){createNameAnchor=0;createNameCaret=value.length();return;}
-		if(ctrl&&(code==KeyEvent.VK_C||code==KeyEvent.VK_X)){if(a!=b)try{Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(value.substring(a,b)),null);}catch(Exception ignored){} if(code==KeyEvent.VK_X&&a!=b){createWorldName=value.substring(0,a)+value.substring(b);createNameCaret=createNameAnchor=a;}return;}
-		if(ctrl&&code==KeyEvent.VK_V){try{Object data=Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);if(data instanceof String){String clip=((String)data).replaceAll("[^A-Za-z0-9_ -]","");int room=32-(value.length()-(b-a));if(clip.length()>room)clip=clip.substring(0,Math.max(0,room));createWorldName=value.substring(0,a)+clip+value.substring(b);createNameCaret=createNameAnchor=a+clip.length();}}catch(Exception ignored){}return;}
+		if(!ampEditFocused&&ctrl&&code==KeyEvent.VK_A){createNameAnchor=0;createNameCaret=value.length();return;}
+		if(!ampEditFocused&&ctrl&&(code==KeyEvent.VK_C||code==KeyEvent.VK_X)){if(a!=b)try{Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(value.substring(a,b)),null);}catch(Exception ignored){} if(code==KeyEvent.VK_X&&a!=b){createWorldName=value.substring(0,a)+value.substring(b);createNameCaret=createNameAnchor=a;}return;}
+		if(!ampEditFocused&&ctrl&&code==KeyEvent.VK_V){try{Object data=Toolkit.getDefaultToolkit().getSystemClipboard().getData(DataFlavor.stringFlavor);if(data instanceof String){String clip=((String)data).replaceAll("[^A-Za-z0-9_ -]","");int room=32-(value.length()-(b-a));if(clip.length()>room)clip=clip.substring(0,Math.max(0,room));createWorldName=value.substring(0,a)+clip+value.substring(b);createNameCaret=createNameAnchor=a+clip.length();}}catch(Exception ignored){}return;}
 		if (ampEditFocused) {
 			String av=ampEdit==null?"":ampEdit;
 			int aa=Math.min(ampCaret,ampAnchor), ab=Math.max(ampCaret,ampAnchor);
@@ -6067,6 +6123,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private static Widget custom(Wid id) { return new Widget(id, WKind.CUSTOM, null, "", "", 0, 0, false, 1f, 0); }
 	private static Widget swatch(Wid id, int rgb, int w) { return new Widget(id, WKind.SWATCH, null, "", "", 0, rgb, false, 1f, w); }
 	private static Widget fixed(Widget k, int w) { return new Widget(k.id(), k.kind(), null, k.text(), k.value(), k.t(), k.arg(), k.disabled(), k.border(), w); }
+	private static Widget disabled(Widget k, boolean d) { return new Widget(k.id(), k.kind(), k.r(), k.text(), k.value(), k.t(), k.arg(), d, k.border(), k.fixedW()); }
 
 	/** Vertical stack. Every widget's rectangle comes from here and nowhere else. */
 	private static final class Lay {
@@ -6111,7 +6168,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			L.row(SLD_H, sld(Wid.FLIGHT, "Flight Speed", tFromFlight(flight), "%.3f".formatted(flight)));
 			L.row(SLD_H, sld(Wid.DIST, "Render Distance", tFromDist(dist), dist + " (" + radius + (radius == 1 ? " chunk" : " chunks") + ")"));
 			L.row(SLD_H, sld(Wid.FOV, "FOV", (fov - FOV_MIN) / (FOV_MAX - FOV_MIN), "%.2f°".formatted(fov)));
-			L.row(SLD_H, sld(Wid.REACH, "Block Reach", (reach - 2) / 48.0, Integer.toString(reach)));
+			L.row(SLD_H, disabled(sld(Wid.REACH, "Block Reach", (reach - 2) / 48.0, Integer.toString(reach)), survival));
 			L.row(32, btn(Wid.BACKGROUND, "Background: " + currentBackground().name()));
 			L.gap(6);
 			L.row(28, btn(Wid.CLASSIC, "Classic Mode: " + (classic ? "ON" : "OFF")), btn(Wid.BITWISE, "Bitwise Mode: " + (xor ? "ON" : "OFF")));
@@ -6196,8 +6253,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			case MUSIC_VOL -> musicVolume = 2 * t;
 			case FLIGHT -> flight = flightFromT(t);
 			case DIST -> requestDist(distFromT(t));
-			case FOV -> setFov(FOV_MIN + (FOV_MAX - FOV_MIN) * t);
-			case REACH -> reach = (byte) (2 + Math.round(t * 48));
+			case FOV -> { userFov = true; setFov(FOV_MIN + (FOV_MAX - FOV_MIN) * t); }
+			case REACH -> { if (!survival) reach = (byte) (2 + Math.round(t * 48)); }
 			case AO -> AO_STRENGTH = Math.round(t * 100) / 100.0;
 			default -> { }
 		}
@@ -6208,7 +6265,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		switch (id) {
 			case SOUND -> sound = !sound;
 			case MUSIC -> musicEnabled = !musicEnabled;
-			case GUI_SCALE -> scale = (byte) (Math.clamp(scale, 1, 3) % 3 + 1);
+			case GUI_SCALE -> { userScale = true; scale = (byte) (Math.clamp(scale, 1, 3) % 3 + 1); }
 			case EXTRA -> settingsPage = 1;
 			case APPLY -> { if (rgbEditChannel >= 0) applyRgbEdit(); settingsMenu = false; settingsPage = 0; }
 			case DEGREES -> degrees = !degrees;
@@ -6229,9 +6286,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	private void settingsClick(int mx, int my) {
 		final Widget k = settingsLayout().hit(mx, my);
-		if (k == null) return;
+		if (k == null || k.disabled()) return;
 		if (k.kind() == WKind.SLIDER) {
-			menuSliderTarget = k.id().ordinal(); // dragging continues in menuSliderDrag
+			menuSliderTarget = k.id().ordinal();
 			applySlider(k.id(), sliderT(k.r(), mx));
 		} else settingsAction(k.id());
 	}
@@ -6263,8 +6320,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		int wd = width;
 		if (wd != fovWidth) {
 			fovWidth = wd;
-			scale = (byte) autoGuiScale(wd);
-			setFov(autoFov(wd));
+			if (!userScale) scale = (byte) autoGuiScale(wd);
+			setFov(userFov ? fov : autoFov(wd));
 		}
 		int newResX = Math.max(1, (int) ((width / 8.0) * Math.pow(2, detail)));
 		int newResY = Math.max(1, (int) ((height / 8.0) * Math.pow(2, detail)));
@@ -6325,6 +6382,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final boolean worldCaves, worldTerrain3D, worldClassic, worldXor, flight;
 		final boolean sSurvival; final double sFlightSpeed; final int sHealth; final byte[][] sInvId; final int[][] sInvCount;
 		final int sBonusHealth, sHasteLevel;
+		final boolean sFreeze;
+		final double svx, svy, svz;
 		final long[] tele;
 		SaveSnapshot(File file, Map<Pos3, Cold> chunks) {
 			this.file = file; this.chunks = chunks;
@@ -6340,6 +6399,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			sSurvival = Nexus.survival; sFlightSpeed = Nexus.flight; sHealth = Nexus.health;
 			sInvId = copyIds(); sInvCount = copyCounts();
 			sBonusHealth = Activator.bonusHealth; sHasteLevel = Activator.hasteLevel;
+			sFreeze = freezeTime; svx = velX; svy = velY; svz = velZ;
 			tele = Activator.snapshotTeleporters();
 		}
 	}
@@ -6456,6 +6516,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 				out.writeBoolean(s.worldClassic); out.writeBoolean(s.worldXor);
 				out.writeBoolean(s.sSurvival); out.writeDouble(s.sFlightSpeed); out.writeInt(s.sHealth);
 				out.writeInt(s.sBonusHealth); out.writeInt(s.sHasteLevel);
+				out.writeBoolean(s.sFreeze); out.writeDouble(s.svx); out.writeDouble(s.svy); out.writeDouble(s.svz);
 				for (int p = 0; p < INV_PAGES; p++)
 					for (int i = 0; i < INV_SLOTS; i++) { out.writeByte(s.sInvId[p][i]); out.writeInt(s.sInvCount[p][i]); }
 				writeChunks(out, s);
@@ -6477,7 +6538,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		try {
 			final DeflaterOutputStream z = new DeflaterOutputStream(out, def, 1 << 16);
 			final DataOutputStream cd = new DataOutputStream(z);
+			int written = 0;
 			for (var e : s.chunks.entrySet()) {
+				if ((++written & 31) == 0) LockSupport.parkNanos(300_000L);
 				final byte[] blob = blobOf(e.getValue());
 				final Pos3 k = e.getKey();
 				cd.writeLong(k.x()); cd.writeLong(k.y()); cd.writeLong(k.z());
@@ -6496,7 +6559,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (!(n.endsWith(".nexus") || n.endsWith(".nexus.bak"))) return false;
 		try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file.toPath())))) {
 			final int m = in.readInt();
-			return m == MAGIC || m == MAGIC_V9 || m == MAGIC_V8;
+			return m == MAGIC || m == MAGIC_V10 || m == MAGIC_V9 || m == MAGIC_V8;
 		} catch (IOException _) { return false; }
 	}
 
@@ -6535,7 +6598,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		// Last resort: choose a new random coordinate in the full 65,536-wide range.
 		Random random=new Random();
 		for(byte i=0;i<32;i++) {
-			SplitDecimal sx=new SplitDecimal(random.nextInt(65536)-32768+0.5), sz=new SplitDecimal(random.nextInt(65536)-32768+0.5);
+			SplitDecimal sx=new SplitDecimal(random.nextInt(131072)-65536+0.5), sz=new SplitDecimal(random.nextInt(131072)-65536+0.5);
 			SplitDecimal sy=new SplitDecimal(); sy.setValue(estimateGround(floorOf(sx),floorOf(sz)));
 			if(savedSpawnObstructed(sx, sy, sz)){worldSpawnX.set(sx);worldSpawnY.set(sy);worldSpawnZ.set(sz);saveRequested=true;requestedSaveFile=activeSaveFile;return;}
 		}
@@ -6574,7 +6637,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		final int MAX_BLOB = 2 * VOL + 16;
 		try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(source.toPath()), 1 << 16))) {
 			final int magic = in.readInt();
-			if (magic != MAGIC && magic != MAGIC_V9 && magic != MAGIC_V8) throw new IOException("Not a Nexus save");
+			if (magic != MAGIC && magic != MAGIC_V10 && magic != MAGIC_V9 && magic != MAGIC_V8) throw new IOException("Not a Nexus save");
 			final SplitDecimal nx = new SplitDecimal(in.readLong(), in.readDouble());
 			final SplitDecimal ny = new SplitDecimal(in.readLong(), in.readDouble());
 			final SplitDecimal nz = new SplitDecimal(in.readLong(), in.readDouble());
@@ -6589,6 +6652,15 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			final int nHealth = in.readInt();
 			int nBonus = 0, nHaste = 0;
 			if (magic != MAGIC_V8) { nBonus = in.readInt(); nHaste = in.readInt(); }
+			boolean nFreeze = false;
+			double nVx = 0, nVy = 0, nVz = 0;
+			if (magic == MAGIC) {
+				nFreeze = in.readBoolean();
+				nVx = in.readDouble(); nVy = in.readDouble(); nVz = in.readDouble();
+				nVx = Double.isFinite(nVx) ? Math.clamp(nVx, -5.0, 5.0) : 0;
+				nVy = Double.isFinite(nVy) ? Math.clamp(nVy, -5.0, 5.0) : 0;
+				nVz = Double.isFinite(nVz) ? Math.clamp(nVz, -5.0, 5.0) : 0;
+			}
 			final byte[][] nInvId = new byte[INV_PAGES][INV_SLOTS];
 			final int[][] nInvCount = new int[INV_PAGES][INV_SLOTS];
 			for (int p = 0; p < INV_PAGES; p++)
@@ -6600,7 +6672,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 			final int count = in.readInt();
 			if (count < 0) throw new IOException("Invalid chunk count: " + count);
-			final boolean legacyKeys = magic != MAGIC;
+			final boolean legacyKeys = magic == MAGIC_V9 || magic == MAGIC_V8;
 			final Map<Pos3, Cold> loaded = new HashMap<>(Math.min(count, 1 << 20) * 2);
 			long[] nTele = EMPTY_LONGS;
 			try (var cd = new DataInputStream(new InflaterInputStream(in))) {
@@ -6631,10 +6703,11 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			caves = nCaves; terrain3D = nT3; amp = nAmp;
 			red = nRed; green = nGreen; blue = nBlue;
 			classic = nClassic; xor = nXor;
+			freezeTime = nFreeze;
 			Activator.setUpgrades(nBonus, nHaste);
 			applySurvivalState(nSurvival, nFlightSpeed, nHealth, nInvId, nInvCount);
 			textures();
-			velX = velY = velZ = 0;
+			velX = nVx; velY = nVy; velZ = nVz; // tick() and run() leave these alone while worldLoading
 
 			setDist(nDist);
 			reloadChunks(false);
@@ -6643,13 +6716,14 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			for (Pos3 k : loaded.keySet()) userTopY = Math.min(userTopY, k.y() * SIZE);
 			activeSaveFile = save;
 			persistentStorage = true;
-			if (magic != MAGIC) { requestedSaveFile = save; saveRequested = true; say("Save upgraded to NXSA"); }
+			if (magic != MAGIC) { requestedSaveFile = save; saveRequested = true; say("Save upgraded to NXS-B"); }
 			repairSavedSpawnIfBlocked();
 			mainMenu = false;
 			frame.setCursor(hidden);
 			frontScreen = 0;
 			lock = true; focus = true;
 			lastPersistentSave = System.currentTimeMillis();
+			lastSavedWorldVer = editVer;
 			needGround = false;
 			prevX.set(x); prevY.set(y); prevZ.set(z);
 			if (dead) die();
@@ -6754,7 +6828,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	private void openMusicDialog() {
 		musicUi = true; dialogOpen = true; lock = false;
 		frame.setCursor(Cursor.getDefaultCursor());
-		velX = velY = velZ = 0;
 		musicFocus = 0; musicNote = ""; loadMusicFields();
 		synchronized (input) { input.clear(); }
 		repaint();
@@ -6770,9 +6843,9 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			musicRates[sel] = rate == Integer.parseInt(BYTEBEAT[sel][2]) ? 0 : rate;
 			musicSeconds = len;
 			saveSettings();
-			musicFieldsFor = -1;                       // reload the clamped values
+			musicFieldsFor = -1;
 			if (musicEnabled) musicPlay(sel);
-			musicNote = musicEnabled ? "Saved. Restarting track..." : "Saved. Music is off in Settings.";
+			musicNote = musicEnabled ? "Saved, restarting track..." : "Saved, music is disabled.";
 		} catch (NumberFormatException ex) { musicNote = "Enter whole numbers only."; }
 	}
 
@@ -6863,7 +6936,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			g.setColor(new Color(220, 224, 232));
 			g.drawString(ellipsize(fm, "Selected: " + t[0] + " by " + t[1], w - 40), x + 20, y + 62);
 			g.drawString(ellipsize(fm, "Default: " + musicDefaultName, w - 40), x + 20, y + 82);
-			g.drawString(ellipsize(fm, "Status: " + st + (musicEnabled ? "" : " (music is off in Settings)"), w - 40), x + 20, y + 102);
+			g.drawString(ellipsize(fm, "Status: " + st, w - 40), x + 20, y + 102);
 			drawButton(g, R[0], "Previous", 0.8f);
 			drawButton(g, R[1], musicStopped ? "Play" : musicPaused ? "Resume" : "Pause", 0.8f);
 			drawButton(g, R[2], "Stop", 0.8f);
@@ -6914,7 +6987,6 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		if (survival) return;
 		modifyUi = true; dialogOpen = true; lock = false;
 		frame.setCursor(Cursor.getDefaultCursor());
-		velX = velY = velZ = 0;
 		modifyValues = new String[] { coordStr(x, false), coordStr(y, true), coordStr(z, false), Long.toString(time) };
 		modifyFocus = 0; modifyCaret = modifyValues[0].length(); modifyAnchor = modifyCaret;
 		synchronized (input) { input.clear(); }
@@ -6939,8 +7011,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 	// ------------------- feature locator (N = cycle target, B = teleport)
 	static final String[] LOC_NAMES = {
 			"Moss Basin", "Snow Basin", "Moss Cave", "Snow Cave", "Obsidian Cave", "Crystal Cave", "Basalt Cave",
-			"Snowy Biome", "Icy Biome", "Desert Biome", "Plains Biome", "Autumn Forest", "Menger Sponge",
-			"Mountain Range", "Giant Pyramid"
+			"Snowy Biome", "Icy Biome", "Desert Biome", "Plains Biome", "Autumn Forest", "Menger Sponge (Random)",
+			"Mountain Range", "Giant Pyramid", "Menger Sponge (Iter. 5)", "Valley"
 	};
 	static int locTarget;
 	static volatile String locMsg = "";
@@ -7026,6 +7098,25 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			MengerSite s = mengerSite(gx, gz);
 			return s.valid ? new double[] { s.ax + 0.5, s.surface - s.size / 2.0 + 0.5, s.az + 0.5 } : null;
 		}
+		if (t == 15) {
+			MengerSite s = mengerSite(gx, gz);
+			if (!s.valid || s.size != 243) return null;
+			return new double[] { s.ax + 0.5 + 135, s.surface - s.size / 2.0 + 0.5, s.az + 0.5 };
+		}
+		if (t == 16) {
+			if (!terrain3D) return null; // valleys only exist with 3D terrain
+			final long cx0 = gx * cell, cz0 = gz * cell;
+			// Cheap reject: the region noise is very smooth, so the cell centre (with margin) decides.
+			if (noise3((cx0 + cell / 2.0) / VALLEY_REGION, 0, (cz0 + cell / 2.0) / VALLEY_REGION, 0x7B) < VALLEY_REGION_LO - 0.08) return null;
+			double bestCut = 45, bx = 0, bz = 0; // ignore the shallow rim, only report real valley floors
+			boolean found = false;
+			for (int i = 0; i < cell; i += 16)
+				for (int j = 0; j < cell; j += 16) {
+					final double qx = cx0 + i, qz = cz0 + j, c = valleyCut(qx, qz);
+					if (c > bestCut) { bestCut = c; bx = qx; bz = qz; found = true; }
+				}
+			return found ? new double[] { bx + 0.5, estimateGround((long) bx, (long) bz), bz + 0.5 } : null;
+		}
 		if (t < 2) {
 			double[] b = basinAt(gx, gz);
 			int want = t == 0 ? CB_MOSS : CB_SNOW;
@@ -7056,8 +7147,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 
 	/** Square rings of cells around the player, stopping once no farther ring can hold a closer hit. */
 	private static double[] search(int t, long px, long pz) {
-		final int cell = t < 2 ? BASIN_CELL : t < 7 ? 32 : t == 12 ? MENGER_CELL : t == 13 ? 512 : t == 14 ? PYR_CELL : 64;
-		final double limit = (t == 13 || t == 14) ? 100000 : LOCATE_RADIUS;
+		final int cell = t < 2 ? BASIN_CELL : t < 7 ? 32 : (t == 12 || t == 15) ? MENGER_CELL : t == 13 ? 512 : t == 14 ? PYR_CELL : t == 16 ? 256 : 64;
+		final double limit = (t == 13 || t == 14 || t == 15 || t == 16) ? 100000 : LOCATE_RADIUS;
 		final int rings = (int) Math.ceil(limit / cell);
 		final long cx = Math.floorDiv(px, (long) cell), cz = Math.floorDiv(pz, (long) cell);
 		double[] best = null;
@@ -7159,6 +7250,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		x.set(nx); y.set(ny); z.set(nz);
 		prevX.set(x); prevY.set(y); prevZ.set(z);
 		velX = velY = velZ = 0;
+		kbX = kbY = kbZ = 0;
 		Particles.clear();
 		if (reload) reloadChunks(true);
 		else cleanupOldChunks(true); // unload everything now outside the new render sphere
@@ -7330,7 +7422,7 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 			if (code == KeyEvent.VK_ESCAPE) { if(settingsMenu)settingsMenu=false; else if(quitConfirm)quitConfirm=false; else { paused=false; lock=true; mouseLookArmed=false; frame.setCursor(hidden); center(); } repaint(); return; }
 			return;
 		}
-		if (code == KeyEvent.VK_ESCAPE) { paused=true; settingsMenu=false; quitConfirm=false; lock=false; frame.setCursor(Cursor.getDefaultCursor()); synchronized(input){input.clear();} velX=velY=velZ=0; repaint(); return; }
+		if (code == KeyEvent.VK_ESCAPE) { paused=true; settingsMenu=false; quitConfirm=false; lock=false; frame.setCursor(Cursor.getDefaultCursor()); synchronized(input){input.clear();} repaint(); return; }
 		if (code == KeyEvent.VK_F2) { takeScreenshot(); return; }
 		if (code == KeyEvent.VK_CONTROL)
 			sprintRequest = true;
@@ -7380,8 +7472,8 @@ public class Nexus extends JPanel implements KeyListener, MouseListener, MouseMo
 		int centerY = framePos.y + frame.getHeight() / 2;
 		final int dxp = mousePos.x - centerX, dyp = mousePos.y - centerY;
 		if (dxp == 0 && dyp == 0) return;
-		yaw += dxp * sensitivity;
-		pitch -= dyp * sensitivity;
+		lookDx.add(dxp);
+		lookDy.add(dyp);
 		center();
 	}
 
@@ -7587,8 +7679,7 @@ final class World {
 
 final class GpuTracer {
 	private static volatile GpuTracer inst;
-	private static volatile boolean building;
-	private static boolean failed;
+	private static volatile boolean building, failed;
 	static volatile int biomeGen; // bump when biome noise inputs change (world reload)
 	static volatile long memReserved, memLive, memBudget, memTotal;
 	static final AtomicLong genGpu = new AtomicLong(), genCpu = new AtomicLong();
@@ -7608,9 +7699,9 @@ final class GpuTracer {
 	private MemorySegment gGws;
 	private Arena genArena;
 	private long genBytes, lastCompact;
-    private static final long TRIM_MS = 3000L;
+    private static final long TRIM_MS = 30000L;
 	static final boolean GPU_BLOCK_LIGHT = true;
-	private static final int LC_MAX_CLUSTERS = 1 << 18, LC_CELL_CAP = 64;
+	private static final int LC_MAX_CLUSTERS = 1 << 18, LC_CELL_CAP = 24;
 	private record ChunkLights(long kx, long ky, long kz, float[] c, int n) { } // c: lx,ly,lz,r,g,b per cluster (chunk-local centroid)
 	private ChunkLights[] lcache = new ChunkLights[0];
 	private MemorySegment bLtab, bLtabI, bLcl;
@@ -7628,6 +7719,13 @@ final class GpuTracer {
 	private record LightTable(int M, int total, long[] key, int[] tabI, float[] cl) { }
 	private Future<LightTable> lightJob;
 	private volatile boolean closed;
+
+	static volatile short memFaultDist;
+	private long syncBytes;
+	private static final long SYNC_MAX_BYTES = 8L << 20;
+	static final class GpuMemoryExhausted extends IllegalStateException {
+		GpuMemoryExhausted(Throwable c) { super("GPU memory exhausted", c); }
+	}
 
 	private static final Linker LINKER = Linker.nativeLinker();
 	private static SymbolLookup lib;
@@ -7672,11 +7770,12 @@ final class GpuTracer {
 
 	private static void ok(int err, String what) { if (err != 0) throw new IllegalStateException(what + " failed (" + err + ")"); }
 
-	private static long retryAt;      // time (ms) when a runtime fault may be retried; 0 = no retry pending
-	private static int retryCount;    // auto-retries used since the last manual F12 retry
+	private static volatile long retryAt;      // time (ms) when a runtime fault may be retried; 0 = no retry pending
+	private static volatile int retryCount;    // auto-retries used since the last manual F12 retry
 
 	static int frame() {
-		partLitN = 0; // declared with the particle fields (static volatile int partLitN)
+		if (failed && memFaultDist != 0 && dist < memFaultDist) { failed = false; memFaultDist = 0; }
+		partLitN = 0;
 		if (failed && gpuEnabled && retryAt != 0 && retryCount < 3 && System.currentTimeMillis() >= retryAt) {
 			retryCount++;
 			retryAt = 0;
@@ -7707,15 +7806,15 @@ final class GpuTracer {
 		} catch (Throwable e) {
 			System.err.println("GPU renderer disabled: " + e);
 			failed = true;
-			retryAt = System.currentTimeMillis() + 10_000L; // runtime fault: try again in 10 s, up to 3 times
 			inst = null;
 			t.close();
-			say("GPU renderer unavailable - using CPU");
+			if (e instanceof GpuMemoryExhausted) { memFaultDist = dist; retryAt = 0; say("GPU out of memory - using CPU"); }
+			else { retryAt = System.currentTimeMillis() + 10_000L; say("GPU renderer unavailable - using CPU"); }
 			return 0;
 		}
 	}
 
-	static void retry() { failed = false; retryCount = 0; retryAt = 0; }
+	static void retry() { failed = false; retryCount = 0; retryAt = 0; memFaultDist = 0; }
 
 	private static int glowCursor;
 	private static boolean glowAny, glowAcc;
@@ -7964,9 +8063,9 @@ final class GpuTracer {
 
 	private void dispatch(int W, int H) throws Throwable {
 		final long gw = ((W + 7) / 8) * 8L, gh = ((H + 7) / 8) * 8L;
-		final long maxPx = (integrated ? (1L << 16) : (1L << 18)) >> (lightBusy ? 2 : 0);
+		final long maxPx = (integrated ? (1L << 15) : (1L << 17)) >> (lightBusy ? 1 : 0);
 		final long t00 = System.nanoTime();
-		long cur = Math.clamp(bandCarry, 64L, maxPx);   // start where last frame ended, not from scratch
+		long cur = Math.clamp(bandCarry, 64L, maxPx); // start where last frame ended, not from scratch
 		if (msPerPx > 0) cur = Math.clamp(Math.min(cur, (long) (BAND_TARGET_MS / msPerPx)), 64L, maxPx);
 		int bands = 0;
 		long y0 = 0, x0 = 0;
@@ -7986,9 +8085,9 @@ final class GpuTracer {
 			ok((int) finish.invoke(queue), "clFinish");
 			final double ms = (System.nanoTime() - t0) / 1e6;
 			final long px = cols * rows;
-			if (ms > 750 && px <= 256) throw new IllegalStateException("GPU too slow on this device (" + (int) ms + " ms for " + px + " px)");
-			if (ms > 1500) { if (++slowStreak >= 3) throw new IllegalStateException("GPU stalled repeatedly (" + (int) ms + " ms)"); }
-			else slowStreak = 0;                                   // one hitch must not kill the renderer
+			if (ms > 3000 && px <= 256) { if (++slowStreak >= 3) throw new IllegalStateException("GPU too slow on this device (" + (int) ms + " ms for " + px + " px)"); }
+			else if (ms > 2000) { if (++slowStreak >= 6) throw new IllegalStateException("GPU stalled repeatedly (" + (int) ms + " ms)"); }
+			else slowStreak = 0;
 			msPerPx = Math.max(ms / px, msPerPx * 0.97);
 			cur = Math.clamp(Math.min((long) (BAND_TARGET_MS / msPerPx), cur + cur / 2), 64L, maxPx);
 			if (ms > BAND_SLOW_MS) { cur = Math.max(64L, cur / 2); if (ms > 250) LockSupport.parkNanos(1_000_000L); }
@@ -7996,7 +8095,7 @@ final class GpuTracer {
 			x0 += cols;
 			if (x0 >= gw) { x0 = 0; y0 += rows; }
 		}
-		bandCarry = Math.clamp(cur / 2, BAND_START_PX, maxPx);
+		bandCarry = Math.clamp(cur, BAND_START_PX, maxPx);
 		gpuMs = (System.nanoTime() - t00) / 1e6; gpuBands = bands;
 	}
 
@@ -8035,7 +8134,7 @@ final class GpuTracer {
 		long pageBytes() {
 			int used = 0;
 			for (int i = 0; i < MAX_PAGES; i++) if (bufs[i] != null) used++;
-			return Math.min(Math.min(maxAlloc, 1L << 30), (64L << 20) << Math.min(used, 4));
+			return Math.min(Math.min(maxAlloc, 256L << 20), (32L << 20) << Math.min(used, 3));
 		}
 		long reserved() { long b = 0; for (int i = 0; i < pages; i++) if (bufs[i] != null) b += cap[i] * elBytes; return b; }
 		long liveBytes() { return liveEl * elBytes; }
@@ -8071,8 +8170,9 @@ final class GpuTracer {
 			int slot = -1;
 			for (int i = 0; i < MAX_PAGES; i++) if (bufs[i] == null) { slot = i; break; }
 			if (slot < 0) return -1;
-			final long bytes = pageBytes();
-			if (bytes / elBytes < n || nodePool.reserved() + cellPool.reserved() + bytes > budget) return -1;
+			final long room = budget - (nodePool.reserved() + cellPool.reserved());
+			final long bytes = Math.min(pageBytes(), room);
+			if (bytes / elBytes < n) return -1;
 			bufs[slot] = GpuTracer.this.buf(4L, bytes);
 			cap[slot] = bytes / elBytes; top[slot] = 0; live[slot] = 0;
 			if (slot >= pages) pages = slot + 1;
@@ -8171,6 +8271,7 @@ final class GpuTracer {
 			final int nUse = o.shared ? 0 : o.top, cUse = o.shared ? 0 : o.ctop;
 			ensure(nodePool, nPg, nOff, nCap, s, nUse);
 			ensure(cellPool, cPg, cOff, cCap, s, cUse);
+			syncBytes += nUse * 4L + cUse * 8L;
 			if (nUse > 0) up(nodePool.bufs[nPg[s]], nOff[s], o.n, 0, nUse, I);
 			if (cUse > 0) up(cellPool.bufs[cPg[s]], cOff[s], o.cells, 0, cUse, J);
 		}
@@ -8179,8 +8280,8 @@ final class GpuTracer {
 		return 1;
 	}
 
-	/** Returns false while the initial/full upload is still in progress (it is spread over several frames). */
 	private boolean syncWorldOnce() throws Throwable {
+		syncBytes = 0;
 		final World wd = world;
 		final int S = wd.present.length;
 		if (S != slots || wd.w != ringW) resetSlots(S, wd.w);
@@ -8191,7 +8292,7 @@ final class GpuTracer {
 			final long end = System.nanoTime() + SYNC_BUDGET_NS;
 			int runLo = -1, runHi = -1, s = syncCursor;
 			for (; s < S; s++) {
-				if ((s & 63) == 0 && System.nanoTime() >= end) break;
+				if (s > syncCursor && (System.nanoTime() >= end || syncBytes >= SYNC_MAX_BYTES)) break;
 				if (syncSlot(s) == 0) continue;
 				if (runLo >= 0 && s - runHi <= 32) runHi = s;
 				else { flushRun(runLo, runHi); runLo = runHi = s; }
@@ -8203,16 +8304,22 @@ final class GpuTracer {
 			return true; // the changed list is intentionally kept: the next pass re-checks slots edited during the upload
 		}
 		Arrays.sort(wd.changedList, 0, wd.changedN);
-		int runLo = -1, runHi = -1;
-		for (int i = 0; i < wd.changedN; i++) {
+		final long end = System.nanoTime() + SYNC_BUDGET_NS;
+		int runLo = -1, runHi = -1, i = 0;
+		for (; i < wd.changedN; i++) {
+			if (i > 0 && (syncBytes >= SYNC_MAX_BYTES || System.nanoTime() >= end)) break; // spread huge edits over several frames
 			final int s = wd.changedList[i];
-			if (syncSlot(s) == 0) continue;
+			final int r = syncSlot(s);
+			wd.changed[s] = false;
+			if (r == 0) continue;
 			if (runLo >= 0 && s - runHi <= 32) runHi = s;
 			else { flushRun(runLo, runHi); runLo = runHi = s; }
 		}
 		flushRun(runLo, runHi);
-		for (int i = 0; i < wd.changedN; i++) wd.changed[wd.changedList[i]] = false;
-		wd.changedN = 0;
+		final int left = wd.changedN - i;
+		System.arraycopy(wd.changedList, i, wd.changedList, 0, left);
+		wd.changedN = left;
+		if (left > 0) Render.warmIncomplete = true; // some chunks not uploaded yet: force another render next frame
 		return true;
 	}
 
@@ -8226,7 +8333,7 @@ final class GpuTracer {
 		} catch (OutOfGpuMemory _) {
 			compact();
 			try { return syncWorldOnce(); }
-			catch (OutOfGpuMemory e) { throw new IllegalStateException("GPU memory exhausted - lower the render distance", e); }
+			catch (OutOfGpuMemory e) { throw new GpuMemoryExhausted(e); }
 		}
 	}
 
@@ -8256,38 +8363,43 @@ final class GpuTracer {
 		return (c[i * 6] >= 32f ? 1 : 0) | (c[i * 6 + 1] >= 32f ? 2 : 0) | (c[i * 6 + 2] >= 32f ? 4 : 0);
 	}
 
-	/** Merges the clusters of any 32-block cell that has more than cap into 8-block buckets (color sums are preserved). */
-	private static float[] capClusters(float[] c, int cap) {
+	private static float[] capClusters(float[] c) {
 		final int n = c.length / 6;
 		final int[] cnt = new int[8];
 		for (int i = 0; i < n; i++) cnt[cellGroup(c, i)]++;
 		boolean over = false;
-		for (int g = 0; g < 8; g++) if (cnt[g] > cap) { over = true; break; }
+		for (int g = 0; g < 8; g++) if (cnt[g] > GpuTracer.LC_CELL_CAP) { over = true; break; }
 		if (!over) return c;
 		final float[] out = new float[n * 6];
 		int m = 0;
 		for (int i = 0; i < n; i++)
-			if (cnt[cellGroup(c, i)] <= cap) { System.arraycopy(c, i * 6, out, m, 6); m += 6; }
+			if (cnt[cellGroup(c, i)] <= GpuTracer.LC_CELL_CAP) { System.arraycopy(c, i * 6, out, m, 6); m += 6; }
 		for (int g = 0; g < 8; g++) {
-			if (cnt[g] <= cap) continue;
+			if (cnt[g] <= GpuTracer.LC_CELL_CAP) continue;
 			final int gx = (g & 1) * 32, gy = ((g >> 1) & 1) * 32, gz = ((g >> 2) & 1) * 32;
-			final double[][] b = new double[64][];
-			for (int i = 0; i < n; i++) {
-				if (cellGroup(c, i) != g) continue;
-				final int k = Math.clamp(((int) (c[i * 6] - gx)) >> 3, 0, 3)
-						| Math.clamp(((int) (c[i * 6 + 1] - gy)) >> 3, 0, 3) << 2
-						| Math.clamp(((int) (c[i * 6 + 2] - gz)) >> 3, 0, 3) << 4;
-				double[] a = b[k];
-				if (a == null) a = b[k] = new double[7];
-				final double w = (double) c[i * 6 + 3] + c[i * 6 + 4] + c[i * 6 + 5] + 1e-9;
-				a[0] += w; a[1] += w * c[i * 6]; a[2] += w * c[i * 6 + 1]; a[3] += w * c[i * 6 + 2];
-				a[4] += c[i * 6 + 3]; a[5] += c[i * 6 + 4]; a[6] += c[i * 6 + 5];
-			}
-			for (double[] a : b) {
-				if (a == null) continue;
-				out[m] = (float) (a[1] / a[0]); out[m + 1] = (float) (a[2] / a[0]); out[m + 2] = (float) (a[3] / a[0]);
-				out[m + 3] = (float) a[4]; out[m + 4] = (float) a[5]; out[m + 5] = (float) a[6];
-				m += 6;
+			for (byte bits = 3; bits <= 4; bits++) { // 8-block buckets (<= 64), then 16-block (<= 8)
+				final int per = 32 >> bits;
+				final double[][] b = new double[per * per * per][];
+				int used = 0;
+				for (int i = 0; i < n; i++) {
+					if (cellGroup(c, i) != g) continue;
+					final int k = Math.clamp(((int) (c[i * 6] - gx)) >> bits, 0, per - 1)
+							+ per * (Math.clamp(((int) (c[i * 6 + 1] - gy)) >> bits, 0, per - 1)
+							+ per * Math.clamp(((int) (c[i * 6 + 2] - gz)) >> bits, 0, per - 1));
+					double[] a = b[k];
+					if (a == null) { a = b[k] = new double[7]; used++; }
+					final double w = (double) c[i * 6 + 3] + c[i * 6 + 4] + c[i * 6 + 5] + 1e-9;
+					a[0] += w; a[1] += w * c[i * 6]; a[2] += w * c[i * 6 + 1]; a[3] += w * c[i * 6 + 2];
+					a[4] += c[i * 6 + 3]; a[5] += c[i * 6 + 4]; a[6] += c[i * 6 + 5];
+				}
+				if (used > GpuTracer.LC_CELL_CAP && bits < 4) continue;
+				for (double[] a : b) {
+					if (a == null) continue;
+					out[m] = (float) (a[1] / a[0]); out[m + 1] = (float) (a[2] / a[0]); out[m + 2] = (float) (a[3] / a[0]);
+					out[m + 3] = (float) a[4]; out[m + 4] = (float) a[5]; out[m + 5] = (float) a[6];
+					m += 6;
+				}
+				break;
 			}
 		}
 		return Arrays.copyOf(out, m);
@@ -8323,7 +8435,7 @@ final class GpuTracer {
 			c[i + 3] = (float) a[4]; c[i + 4] = (float) a[5]; c[i + 5] = (float) a[6];
 			i += 6;
 		}
-		return capClusters(c, LC_CELL_CAP);
+		return capClusters(c);
 	}
 
 	/** Must match hashSlot in the kernel exactly. */
@@ -8470,7 +8582,7 @@ final class GpuTracer {
 
 	private boolean shouldCompact(long now) {
 		final long res = nodePool.reserved() + cellPool.reserved(), liv = nodePool.liveBytes() + cellPool.liveBytes();
-		return res >= (512L << 20) && liv * 4 < res && now - lastCompact >= 120_000L;
+		return res >= (1024L << 20) && liv * 6 < res && now - lastCompact >= 600_000L;
 	}
 
 	private void compact() throws Throwable {
@@ -8604,8 +8716,8 @@ final class GpuTracer {
 		ok((int) writeBuffer.invoke(queue, b, 0, byteOff, bytes, src, 0, MemorySegment.NULL, MemorySegment.NULL), "clEnqueueWriteBuffer");
 	}
 
-	/** Uploads an array slice without waiting. Works for any primitive array + its layout. */
 	private void up(MemorySegment b, long elemOff, Object arr, int srcOff, int len, ValueLayout lay) throws Throwable {
+		if (len <= 0) return;
 		final long es = lay.byteSize();
 		final int piece = Math.clamp(stage.byteSize() / (2 * es), 1, len);
 		for (int done = 0; done < len; done += piece) {
@@ -8662,22 +8774,6 @@ final class GpuTracer {
 
 	private static boolean fits(long d) { return d > -(1L << 30) && d < (1L << 30); }
 
-	/** Menger sponges near the camera (flat lighting), camera-relative, appended to ip at index 40. */
-	private int packSites(long pbx, long pby, long pbz) {
-		final long reach = (long) Render.marchDist + 100;
-		int n = 0;
-		for (long a = Math.floorDiv(pbx - reach, (long) MENGER_CELL); a <= Math.floorDiv(pbx + reach, (long) MENGER_CELL) && n < 64; a++)
-			for (long b = Math.floorDiv(pbz - reach, (long) MENGER_CELL); b <= Math.floorDiv(pbz + reach, (long) MENGER_CELL) && n < 64; b++) {
-				final MengerSite s = mengerSite(a, b);
-				if (!s.valid) continue;
-				final long x0 = s.ax - s.size / 2 - pbx, z0 = s.az - s.size / 2 - pbz, top = s.surface - s.size + 1 - pby, bot = s.surface - pby;
-				if (!fits(x0) || !fits(z0) || !fits(top) || !fits(bot)) continue;
-				final int o = 48 + 5 * n++;
-				ip[o] = (int) x0; ip[o + 1] = (int) z0; ip[o + 2] = s.size; ip[o + 3] = (int) top; ip[o + 4] = (int) bot;
-			}
-		return n;
-	}
-
 	private void syncCave(CaveFog.Field cf) throws Throwable {
 		if (cf == caveSeen || cf == null) return;
 		caveSeen = cf;
@@ -8731,7 +8827,7 @@ final class GpuTracer {
 		ip[24] = Render.cls ? 1 : 0;
 		ip[25] = lightQ >= 1 ? 1 : 0;
 		ip[26] = N; ip[27] = R; ip[28] = (int) (pbx & 15); ip[29] = (int) (pbz & 15);
-		ip[30] = full ? packSites(pbx, pby, pbz) : 0;
+		ip[30] = 0;
 		ip[31] = ++frameNo;
 		final boolean lightOn = GPU_BLOCK_LIGHT && lightOk && ltabMask >= 0 && blockLightingEnabled && lightQ >= 1 && !Render.cls;
 		lightBusy = lightOn;
@@ -8760,7 +8856,7 @@ final class GpuTracer {
 		fp[32] = (float) Render.lx; fp[33] = (float) Render.ly; fp[34] = (float) Render.lz;
 		fp[35] = (float) Render.fLR; fp[36] = (float) Render.fLG; fp[37] = (float) Render.fLB;
 		fp[38] = (float) red; fp[39] = (float) green; fp[40] = (float) blue;
-		up(bIp, 0, ip, 0, 48 + 5 * ip[30], I);
+		up(bIp, 0, ip, 0, 48, I);
 		up(bLp, 0, lp, 0, 6, J);
 		up(bFp, 0, fp, 0, 48, ValueLayout.JAVA_FLOAT);
 		dispatch(W, H);
@@ -9347,20 +9443,6 @@ final class GpuTracer {
 		  return res;
 		}
 
-		int inSponge(int bx, int by, int bz, __global const int* ip) {
-		  const int n = ip[30];
-		  for (int i = 0; i < n; i++) {
-		    const int o = 48 + 5 * i, x0 = ip[o], z0 = ip[o + 1], sz = ip[o + 2], ty = ip[o + 3], sf = ip[o + 4];
-		    if (bx >= x0 && bx < x0 + sz && bz >= z0 && bz < z0 + sz && by >= ty && by <= sf) return 1;
-		  }
-		  return 0;
-		}
-
-		float faceShade(int axis, int sg) {
-		  const int i = axis * 2 + (sg > 0 ? 1 : 0);
-		  return i == 0 ? 0.80f : i == 1 ? 0.88f : i == 2 ? 1.0f : i == 3 ? 0.68f : i == 4 ? 0.74f : 0.94f;
-		}
-
 		int pack3(float3 c) {
 		  const int r = clamp((int)(c.x * 255.0f), 0, 255), g = clamp((int)(c.y * 255.0f), 0, 255), b = clamp((int)(c.z * 255.0f), 0, 255);
 		  return (r << 16) | (g << 8) | b;
@@ -9369,61 +9451,65 @@ final class GpuTracer {
 		#define LC_R 15.0f
 		float3 lightSum(float px, float py, float pz, __global const int* ip, __global const long* lp,
 			            __global const long* ltab, __global const int* ltabI, __global const float* lcl) {
-		const int mask = ip[37], ox = ip[32], oy = ip[33], oz = ip[34];
-		const int x0 = ((int)floor(px - LC_R) + ox) >> 5, x1 = ((int)floor(px + LC_R) + ox) >> 5;
-		const int y0 = ((int)floor(py - LC_R) + oy) >> 5, y1 = ((int)floor(py + LC_R) + oy) >> 5;
-		const int z0 = ((int)floor(pz - LC_R) + oz) >> 5, z1 = ((int)floor(pz + LC_R) + oz) >> 5;
-		float3 s = (float3)(0.0f);
-		for (int cz = z0; cz <= z1; cz++) for (int cy = y0; cy <= y1; cy++) for (int cx = x0; cx <= x1; cx++) {
-			const long kx = lp[3] + cx, ky = lp[4] + cy, kz = lp[5] + cz;
-			ulong h = (ulong)kx * 0x9E3779B97F4A7C15UL; h ^= h >> 31;
-			h += (ulong)ky * 0xC2B2AE3D27D4EB4FUL; h ^= h >> 31;
-			h += (ulong)kz * 0x165667B19E3779F9UL; h ^= h >> 31;
-			int i = (int)(h & (ulong)mask);
-			for (int n = 0; n <= mask; n++) {
-			    const int cnt = ltabI[2 * i + 1];
-			    if (cnt == 0) break;
-			    if (ltab[3 * i] == kx && ltab[3 * i + 1] == ky && ltab[3 * i + 2] == kz) {
-			        const int st = ltabI[2 * i];
-			        const float bx = (float)(cx * 32 - ox), by = (float)(cy * 32 - oy), bz = (float)(cz * 32 - oz);
-			        for (int j = 0; j < cnt; j++) {
-			        __global const float* c = lcl + (st + j) * 6;
-			        const float dx = bx + c[0] - px, dy = by + c[1] - py, dz = bz + c[2] - pz;
-			        const float q = dx * dx + dy * dy + dz * dz;
-			        if (q >= LC_R * LC_R) continue;
-			        const float u = 1.0f - sqrt(q) * (1.0f / LC_R);
-			        s += (u * u) * (float3)(c[3], c[4], c[5]);
-			      }
-			      break;
-			    }
-			    i = (i + 1) & mask;
-			  }
+            const int mask = ip[37], ox = ip[32], oy = ip[33], oz = ip[34];
+			const int x0 = ((int)floor(px - LC_R) + ox) >> 5, x1 = ((int)floor(px + LC_R) + ox) >> 5;
+			const int y0 = ((int)floor(py - LC_R) + oy) >> 5, y1 = ((int)floor(py + LC_R) + oy) >> 5;
+			const int z0 = ((int)floor(pz - LC_R) + oz) >> 5, z1 = ((int)floor(pz + LC_R) + oz) >> 5;
+			float3 s = (float3)(0.0f);
+		    for (int cz = z0; cz <= z1; cz++) for (int cy = y0; cy <= y1; cy++) for (int cx = x0; cx <= x1; cx++) {
+			    const float bx = (float)(cx * 32 - ox), by = (float)(cy * 32 - oy), bz = (float)(cz * 32 - oz);
+			 	const float ddx = fmax(fmax(bx - px, px - (bx + 32.0f)), 0.0f);
+			 	const float ddy = fmax(fmax(by - py, py - (by + 32.0f)), 0.0f);
+			 	const float ddz = fmax(fmax(bz - pz, pz - (bz + 32.0f)), 0.0f);
+			 	if (ddx * ddx + ddy * ddy + ddz * ddz >= LC_R * LC_R) continue; // the cell cannot reach us
+			 	const long kx = lp[3] + cx, ky = lp[4] + cy, kz = lp[5] + cz;
+			 	ulong h = (ulong)kx * 0x9E3779B97F4A7C15UL; h ^= h >> 31;
+			 	h += (ulong)ky * 0xC2B2AE3D27D4EB4FUL; h ^= h >> 31;
+			 	h += (ulong)kz * 0x165667B19E3779F9UL; h ^= h >> 31;
+			 	int i = (int)(h & (ulong)mask);
+			 	for (int n = 0; n <= mask; n++) {
+			 	    const int cnt = ltabI[2 * i + 1];
+			 		if (cnt == 0) break;
+			 		if (ltab[3 * i] == kx && ltab[3 * i + 1] == ky && ltab[3 * i + 2] == kz) {
+			 			const int st = ltabI[2 * i];
+			 			for (int j = 0; j < cnt; j++) {
+			 				__global const float* c = lcl + (st + j) * 6;
+			 				const float dx = bx + c[0] - px, dy = by + c[1] - py, dz = bz + c[2] - pz;
+			 				const float q = dx * dx + dy * dy + dz * dz;
+			 				if (q >= LC_R * LC_R) continue;
+			 				const float u = 1.0f - sqrt(q) * (1.0f / LC_R);
+			 				s += (u * u) * (float3)(c[3], c[4], c[5]);
+			 			}
+			 			break;
+			 		}
+			 		i = (i + 1) & mask;
+			 	}
 			}
 			const float peak = fmax(s.x, fmax(s.y, s.z));
 			if (peak > 1.0f) s *= 1.0f / peak;
-			return s;
+		    return s;
 		}
 
-		/* Same sample point rule as Render.blockLightFace: per-texel near, 2/4-block cells far. */
 		float3 blockLightAt(const Hit* h, int sg, __global const int* ip, __global const float* fp, __global const long* lp,
-			                __global const long* ltab, __global const int* ltabI, __global const float* lcl) {
+			                __global const long* ltab, __global const int* ltabI, __global const float* lcl, const int em) {
+			const int bottom = h->axis == 1 && sg > 0 && !em;
 			float px, py, pz;
 			if (h->t >= 64.0f) {
-				const int sh = h->t < 128.0f ? 1 : 2, hs = 1 << (sh - 1);
-			    const int fx = h->bx + (h->axis == 0 ? sg : 0), fy = h->by + (h->axis == 1 ? sg : 0), fz = h->bz + (h->axis == 2 ? sg : 0);
-			    px = (float)((((fx + ip[32]) >> sh) << sh) - ip[32] + hs);
-			    py = (float)((((fy + ip[33]) >> sh) << sh) - ip[33] + hs);
-			    pz = (float)((((fz + ip[34]) >> sh) << sh) - ip[34] + hs);
+			  const int sh = h->t < 128.0f ? 1 : 2, hs = 1 << (sh - 1);
+			  const int fx = h->bx + (h->axis == 0 ? sg : 0), fy = h->by + (h->axis == 1 && !bottom ? sg : 0), fz = h->bz + (h->axis == 2 ? sg : 0);
+			  px = (float)((((fx + ip[32]) >> sh) << sh) - ip[32] + hs);
+			  py = (float)((((fy + ip[33]) >> sh) << sh) - ip[33] + hs);
+			  pz = (float)((((fz + ip[34]) >> sh) << sh) - ip[34] + hs);
 			} else {
-			    int G = ip[36];
-			    const float f = h->t * fmax(fp[10], fp[11]);
-			    while (G > 1 && G * f > 1.0f) G >>= 1;
-			    const float off = sg * (1.0f / 32.0f);
-			    px = h->axis == 0 ? (float)(sg < 0 ? h->bx : h->bx + 1) + off : (floor(h->hx * G) + 0.5f) / G;
-			    py = h->axis == 1 ? (float)(sg < 0 ? h->by : h->by + 1) + off : (floor(h->hy * G) + 0.5f) / G;
-			    pz = h->axis == 2 ? (float)(sg < 0 ? h->bz : h->bz + 1) + off : (floor(h->hz * G) + 0.5f) / G;
+			  int G = ip[36];
+			  const float f = h->t * fmax(fp[10], fp[11]);
+			  while (G > 1 && G * f > 1.0f) G >>= 1;
+			  const float off = sg * (1.0f / 32.0f);
+			  px = h->axis == 0 ? (float)(sg < 0 ? h->bx : h->bx + 1) + off : (floor(h->hx * G) + 0.5f) / G;
+			  py = h->axis == 1 ? (bottom ? (float)h->by + 0.5f : (float)h->by + off) : (floor(h->hy * G) + 0.5f) / G;
+			  pz = h->axis == 2 ? (float)(sg < 0 ? h->bz : h->bz + 1) + off : (floor(h->hz * G) + 0.5f) / G;
 			}
-			return lightSum(px, py, pz, ip, lp, ltab, ltabI, lcl);
+		    return lightSum(px, py, pz, ip, lp, ltab, ltabI, lcl);
 		}
 
 		int packLight(float3 c) {
@@ -9475,33 +9561,34 @@ final class GpuTracer {
 			    const int sg = -h.step;
 			    const float d2 = h.hx * h.hx + h.hy * h.hy + h.hz * h.hz;
 			    const float sunDot = sg * (h.axis == 0 ? fp[32] : (h.axis == 1 ? fp[33] : fp[34]));
+			    const int emit = glow[h.id] > 0.0f;
+			    const float sunDotEff = emit ? fmax(0.0f, -fp[33]) : sunDot;
 			    float4 fv = (float4)(0.0f);
 			    float ft = 0.0f;
-			    int nearF = 0, porous = 0;
+			    int nearF = 0;
 			    if (full) {
 			      fv = fogAt(h.hx, h.hy, h.hz, ip, fp, grid, cg);
 			      ft = fmin(1.0f, h.t * fv.w / fp[16]);
 			      nearF = ft < 0.97f;
-			      porous = nearF && inSponge(h.bx, h.by, h.bz, ip);
 			    }
 			    int wantSh, wantAo;
 			    if (!full) {
-			      wantSh = (ip[21] & 1) && sunDot > 0.02f;
-			      wantAo = (ip[21] & 2) && opq[h.id] && d2 <= 262144.0f;
+			      wantSh = (ip[21] & 1) && !emit && sunDot > 0.02f;
+			      wantAo = (ip[21] & 2) && !emit && opq[h.id] && d2 <= 262144.0f;
 			    } else {
-			      wantSh = !cls && nearF && !porous && sunDot > 0.02f && fp[19] <= 0.5f;
-			      wantAo = nearF && !porous && ip[25] && fp[18] > 0.0f && opq[h.id] && d2 <= 262144.0f;
+			      wantSh = !cls && nearF && !emit && sunDot > 0.02f && fp[19] <= 0.5f;
+			      wantAo = nearF && ip[25] && fp[18] > 0.0f && !emit && opq[h.id] && d2 <= 262144.0f;
 			    }
 			    int r = 0; float ao = 1.0f;
 			    if (wantSh) { r = shadowFor(&h, sg, &pc, atlas, opq, fp, PA); if (r & 2) hov[8] = ip[31]; }
 			    if (wantAo) ao = clamp(aoFor(&h, sg, &pc, opq, PA), 0.0f, 1.0f);
-			    const int blOn = ip[35] != 0 && !cls && h.t < 0.92f * fp[16];
+			    const int blOn = ip[35] != 0 && !cls && h.t < min(0.92f * fp[16], 256.0f);
 			    if (!full) {
 			      int meta = h.id | (h.axis << 8) | ((h.step + 1) << 10) | (1 << 12);
 			      if (ip[21] & 1) meta |= (1 << 24) | ((wantSh ? (r & 1) : 0) << 13) | (((r >> 1) & 1) << 14);
 			      if (wantAo) meta |= (1 << 15) | (((int)(ao * 255.0f + 0.5f)) << 16);
 			      const int oo = gid * 7;
-			      if (blOn) { meta |= (1 << 25); out[oo + 6] = packLight(blockLightAt(&h, sg, ip, fp, lp, ltab, ltabI, lcl)); }
+			      if (blOn) { meta |= (1 << 25); out[oo + 6] = packLight(blockLightAt(&h, sg, ip, fp, lp, ltab, ltabI, lcl, emit)); }
 			      out[oo] = h.bx; out[oo + 1] = h.by; out[oo + 2] = h.bz;
 			      out[oo + 3] = meta; out[oo + 4] = as_int(h.t); out[oo + 5] = h.color;
 			      return;
@@ -9512,19 +9599,15 @@ final class GpuTracer {
 			    const float strength = cls ? fp[18] * 0.5f : fp[18];
 			    const float aoS = wantAo ? fmax(0.02f, pow(fmax(ao, 0.02f), strength)) : 1.0f;
 			    float3 bl = (float3)(0.0f);
-			    if (blOn && nearF && !porous && ft < 0.92f) bl = blockLightAt(&h, sg, ip, fp, lp, ltab, ltabI, lcl);
+			    if (blOn && nearF && ft < 0.92f) bl = blockLightAt(&h, sg, ip, fp, lp, ltab, ltabI, lcl, emit);
 			    float3 res;
 			    if (cls) {
-			      if (porous) res = base * (0.78f * faceShade(h.axis, sg) * (1.0f - ft)) + fc * ft;
-			      else res = base * ((255 - ((h.axis + 2) % 3) * 50) / 255.0f * (1.0f - ft) * aoS) + fc * ft;
+			      res = base * ((255 - ((h.axis + 2) % 3) * 50) / 255.0f * (1.0f - ft) * aoS) + fc * ft;
 			    } else if (!nearF) {
 			      res = base * (ambC * 0.55f + gl) * (1.0f - ft) + fc * ft;
-			    } else if (porous) {
-			      const float day = sst(-0.1f, 0.4f, -fp[33]) * (1.0f - fp[19]), dim = 1.0f - 0.6f * fp[19];
-			      res = base * ((ambC * dim + sunC * (0.55f * day)) * faceShade(h.axis, sg) + gl) * (1.0f - ft) + fc * ft;
 			    } else {
 			      const float cv = fp[19];
-			      const float sunV = (cv > 0.5f || (wantSh && (r & 1))) ? 0.0f : fmax(0.0f, sunDot);
+			      const float sunV = (cv > 0.5f || (wantSh && (r & 1))) ? 0.0f : fmax(0.0f, sunDotEff);
 			      const float skyO = cv > 0.5f ? 0.0f : 1.0f;
 			      const float shade = fmax(cv, 0.35f * (1.0f - sst(0.0f, 0.85f, skyO)));
 			      const float skyL = fmax(0.78f + (0.035f - 0.78f) * shade, skyO);
@@ -9596,6 +9679,8 @@ final class Render implements Callable<Void> {
 	private final long[] lKey = new long[LCACHE];
 	private final int[] lVal = new int[LCACHE];
 	static volatile boolean shadowProvisional; // some shadow ray crossed an unloaded chunk this frame
+	static final double EMIT_BOTTOM_SUN = 0.6;
+	static final double LIGHT_MAX_T = 256;
 	static boolean gpuActive;
 	static int[] gpuHit = new int[0];
 	private double gpuAo = -1;   // -1 = not provided by the GPU
@@ -10224,51 +10309,12 @@ final class Render implements Callable<Void> {
 		fogCamR = camFog.r; fogCamG = camFog.g; fogCamB = camFog.b;
 	}
 
-	// Snapshot of the sponge sites around the renderer's current 1024x1024 column cell.
-	// Built locally and assigned in one go, so a half-built list is never visible.
-	private long pgx = Long.MIN_VALUE, pgz;
-	private int pgVer = -1;
-	private Nexus.MengerSite[] pSites = new Nexus.MengerSite[0];
-
-	private boolean flatPorousLighting(long x, long y, long z) {
-		final long gx = Math.floorDiv(x, (long) Nexus.MENGER_CELL), gz = Math.floorDiv(z, (long) Nexus.MENGER_CELL);
-		if (gx != pgx || gz != pgz || pgVer != Nexus.worldVer) {
-			Nexus.MengerSite[] tmp = new Nexus.MengerSite[9];
-			int n = 0;
-			for (long a = gx - 1; a <= gx + 1; a++)
-				for (long b = gz - 1; b <= gz + 1; b++) {
-					Nexus.MengerSite s = Nexus.mengerSite(a, b);
-					if (s.valid) tmp[n++] = s;
-				}
-			pSites = Arrays.copyOf(tmp, n);
-			pgx = gx; pgz = gz; pgVer = Nexus.worldVer;
-		}
-		for (Nexus.MengerSite s : pSites) {
-			final long x0 = s.ax - s.size / 2, z0 = s.az - s.size / 2, topY = s.surface - s.size + 1;
-			if (x >= x0 && x < x0 + s.size && z >= z0 && z < z0 + s.size && y >= topY && y <= s.surface)
-				return true;
-		}
-		return false;
-	}
-
-	/** Brightness per side of flat-lit (porous) blocks. Keep in sync with faceShade() in the kernel. */
-	static final double[] FACE_SHADE = { 0.80, 0.88, 1.0, 0.68, 0.74, 0.94 };
-
 	private void shadeClassic() {
 		final double hx = hHx, hy = hHy, hz = hHz;
 		final byte axis = hAxis, sign = hSign;
 
 		fogAt(hx, hy, hz);
-
 		final double ft = Math.min(1.0, hT * fog.dens / maxDist);
-
-		if (ft < FOG_SKIP && flatPorousLighting(hBx, hBy, hBz)) {
-			final double flat = 0.78 * (1.0 - ft) * FACE_SHADE[axis * 2 + (sign > 0 ? 1 : 0)];
-			hR = hR * flat + fog.r * ft;
-			hG = hG * flat + fog.g * ft;
-			hB = hB * flat + fog.b * ft;
-			return;
-		}
 
 		double shade = (0xFF - (axis + 2) % 3 * 50) / 255.0;
 		shade *= 1.0 - ft;
@@ -10281,15 +10327,10 @@ final class Render implements Callable<Void> {
 				&& hId >= 0
 				&& hId < OPAQUE.length
 				&& OPAQUE[hId]) {
-
 			final long fx = hBx + (axis == 0 ? sign : 0);
 			final long fy = hBy + (axis == 1 ? sign : 0);
 			final long fz = hBz + (axis == 2 ? sign : 0);
-
-			shade *= faceAO(
-					hx, hy, hz, axis, fx, fy, fz,
-					AO_STRENGTH * 0.5
-			);
+			shade *= faceAO(hx, hy, hz, axis, fx, fy, fz, AO_STRENGTH * 0.5);
 		}
 
 		hR = hR * shade + fog.r * ft;
@@ -10315,43 +10356,27 @@ final class Render implements Callable<Void> {
 		}
 
 		final long fx = hBx + (axis == 0 ? sign : 0), fy = hBy + (axis == 1 ? sign : 0), fz = hBz + (axis == 2 ? sign : 0);
-		if (flatPorousLighting(hBx, hBy, hBz)) {
-			// Flat, bright light: ambient plus a fixed share of the sun, faded out at night / underground.
-			final double day = smoothstep(-0.1, 0.4, -ly) * (1.0 - cave);
-			final double dim = 1.0 - 0.6 * cave;
-			final double fs = FACE_SHADE[axis * 2 + (sign > 0 ? 1 : 0)];
-			final double lr = (ambR * dim + sunR * 0.55 * day) * fs;
-			final double lg = (ambG * dim + sunG * 0.55 * day) * fs;
-			final double lb = (ambB * dim + sunB * 0.55 * day) * fs;
-			hR = cr * (lr + gl) * (1 - ft) + fog.r * ft;
-			hG = cg * (lg + gl) * (1 - ft) + fog.g * ft;
-			hB = cb * (lb + gl) * (1 - ft) + fog.b * ft;
-			return;
-		}
 
 		double sky = 1, open = 1;
 		// Ignore sky leakage in tall cave chambers while the camera is classified underground.
 		if (cave > 0.5) { sky = 0; open = 0; }
 
-		double sun = Math.max(0, sign * (axis == 0 ? lx : axis == 1 ? ly : lz));
+		final boolean emitter = gl > 0;
+		double sun = emitter ? Math.max(0, -ly) : Math.max(0, sign * (axis == 0 ? lx : axis == 1 ? ly : lz));
 		if (sun > 0.02) {
 			if (fastTile) sun *= 0.6;                       // placeholder until this tile is refined
 			else if (open < 0.05) sun = 0;                  // fully roofed over: no direct outside light
-			else if (gpuSh >= 0 ? gpuSh == 1 : inShadow(hx, hy, hz, axis, sign, fx, fy, fz, t)) sun = 0;
+			else if (!emitter && (gpuSh >= 0 ? gpuSh == 1 : inShadow(hx, hy, hz, axis, sign, fx, fy, fz, t))) sun = 0;
 		}
 
 		double ao = 1.0;
-
 		if (AO_STRENGTH > 0.0
+				&& !emitter
 				&& q >= 1
 				&& id < OPAQUE.length
 				&& OPAQUE[id]
 				&& withinAORange(hx, hy, hz)) {
-
-			ao = faceAO(
-					hx, hy, hz, axis, fx, fy, fz,
-					AO_STRENGTH
-			);
+			ao = faceAO(hx, hy, hz, axis, fx, fy, fz, AO_STRENGTH);
 		}
 
 		final double enclosed = 1 - smoothstep(0.0, 0.85, sky);
@@ -10363,8 +10388,8 @@ final class Render implements Callable<Void> {
 		double k = sun * 0.55 * (0.78 + 0.22 * softAO);
 
 		double bR = 0, bG = 0, bB = 0;
-		if (Nexus.blockLightingEnabled && q >= 1 && ft < LIGHT_FOG_SKIP) {
-			if (gpuBl >= 0) unpackLight(gpuBl); else blockLightFace(hx, hy, hz, axis, sign, fx, fy, fz, t);
+		if (Nexus.blockLightingEnabled && q >= 1 && ft < LIGHT_FOG_SKIP && t < LIGHT_MAX_T) {
+			if (gpuBl >= 0) unpackLight(gpuBl); else blockLightFace(hx, hy, hz, axis, sign, fx, fy, fz, t, emitter);
 			bR = blR; bG = blG; bB = blB;
 		}
 
@@ -10676,12 +10701,14 @@ final class Render implements Callable<Void> {
 		lKey[slot] = key;
 	}
 
-	/** Light at one lit texel of a face. (hx,hy,hz) = hit point relative to the camera block; (fx,fy,fz) = voxel in front of the face. */
-	private void blockLightFace(double hx, double hy, double hz, byte axis, byte sign, long fx, long fy, long fz, double t) {
+	private void blockLightFace(double hx, double hy, double hz, byte axis, byte sign, long fx, long fy, long fz, double t, boolean emitter) {
 		blR = blG = blB = 0;
+		// Downward faces sample from the middle of their own block (fy - 1), so the underside gets the same light as the sides.
+		final boolean bottom = axis == 1 && sign > 0 && !emitter;
+		final long ey = bottom ? fy - 1 : fy;
 		if (t >= LIGHT_NEAR) { // far: cached 2- or 4-block cells, sampled at the cell centre
 			final int s = t < LIGHT_FAR ? 1 : 2, half = (1 << s) >> 1;
-			final long qx = fx >> s, qy = fy >> s, qz = fz >> s, ox = qx << s, oy = qy << s, oz = qz << s;
+			final long qx = fx >> s, qy = ey >> s, qz = fz >> s, ox = qx << s, oy = qy << s, oz = qz << s;
 			final EmitList e = emittersFor(ox + half, oy + half, oz + half);
 			lightProvisional = !e.valid;
 			if (e.n == 0) return;
@@ -10692,9 +10719,9 @@ final class Render implements Callable<Void> {
 			storeLight(slot, key);
 			return;
 		}
-		final EmitList e = emittersFor(fx, fy, fz); // the sample always lies inside the front voxel
+		final EmitList e = emittersFor(fx, ey, fz); // the sample always lies inside this voxel
 		lightProvisional = !e.valid;
-		if (e.n == 0) return;                       // the common case: nothing glows nearby
+		if (e.n == 0) return;
 		int G = Nexus.blockLightDensity;
 		final double fp = t * Math.max(xScale, yScale);
 		while (G > 1 && G * fp * TEXEL_LOD > 1.0) G >>= 1;
@@ -10708,7 +10735,8 @@ final class Render implements Callable<Void> {
 				break;
 			case 1:
 				cu = cellIdx(pbx, hx, G); cv = cellIdx(pbz, hz, G); nw = fy;
-				px = cellCentre(cu, pbx, G); py = (fy + (sign < 0 ? 1 : 0) - pby) + off; pz = cellCentre(cv, pbz, G);
+				px = cellCentre(cu, pbx, G); pz = cellCentre(cv, pbz, G);
+				py = bottom ? (ey + 0.5 - pby) : (fy + (sign < 0 ? 1 : 0) - pby) + off;
 				break;
 			default:
 				cu = cellIdx(pbx, hx, G); cv = cellIdx(pby, hy, G); nw = fz;
@@ -11118,9 +11146,12 @@ final class Fog {
 		return CaveFog.sample(bx, ox, by, oy, bz, oz, caveBlend);
 	}
 
+	private static final ThreadLocal<double[]> CAVE_TMP = ThreadLocal.withInitial(() -> new double[4]);
+
 	/** Fog colour + density of cave voxel (x,y,z). Pure, so any thread may call it. */
 	static void caveNode(long x, long y, long z, float[] dst, int o) {
-		final double[] c = CAVE[0].clone();
+		final double[] c = CAVE_TMP.get();
+		System.arraycopy(CAVE[0], 0, c, 0, 4);
 		for (int b : ASC) {
 			final double w = Nexus.zone(b, x, y, z);
 			if (w > 0) for (int j = 0; j < 4; j++) c[j] += (CAVE[b][j] - c[j]) * w;
@@ -11347,9 +11378,13 @@ final class Octree implements Cold {
 		if (!shared) blob = null;
 	}
 
-	/** Sets a voxel; splits uniform leaves on demand and re-merges uniform siblings. Returns true if changed. */
 	boolean set(int x, int y, int z, byte b) {
+		if (!setImpl(x, y, z, b)) return false;
 		ver++;
+		return true;
+	}
+
+	private boolean setImpl(int x, int y, int z, byte b) {
 		final int id = b & 0xFF, lv = LEAF | id;
 		if (root < 0) {
 			if (root == lv) return false;
@@ -12213,7 +12248,6 @@ final class Activator {
 		}
 		// Land on a corner tile (rhodonite/tanzanite): topaz would launch the player. Feet = floor - 1.54, exact long math.
 		moveTo(new SplitDecimal(to.x() + 1, 0.5), new SplitDecimal(to.y() + 1, -1.54), new SplitDecimal(to.z() + 1, 0.5), false);
-		fallDist = 0;
 		say("Teleported to " + posStr(to.x(), to.y(), to.z()));
 		return true;
 	}
