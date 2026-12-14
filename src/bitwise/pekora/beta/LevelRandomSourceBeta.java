@@ -4,9 +4,12 @@ import java.util.Arrays;
 import java.util.Random;
 
 import bitwise.Nexus;
+import bitwise.noise.Noises;
 import bitwise.noise.beta.PerlinNoise;
 import bitwise.pekora.Config;
 import bitwise.pekora.GenVer;
+import bitwise.terraingen.Caves;
+import bitwise.terraingen.Terrain;
 import bitwise.util.Interpolator;
 import bitwise.util.MathHelper;
 import bitwise.pekora.GenVer;
@@ -25,7 +28,7 @@ public class LevelRandomSourceBeta extends GenVer {
 		this.forestNoise = new PerlinNoise(this.random, 8);
 	}
 	
-	public void fillArr(byte[] data, long cx, long cy, long cz) {
+	public double[] fillArr(byte[] data, long cx, long cy, long cz) {
         final int size = Config.CHUNK_SIZE[0]; // 64
         final int inX = 5, inY = 17, inZ = 5;
         final double stepXZ = (double) size / (inX - 1); // 64.0 / 4.0  = 16.0
@@ -37,14 +40,6 @@ public class LevelRandomSourceBeta extends GenVer {
 
         double[] coarse = this.getHeightsLegacyModded(null,
                 baseX, baseY, baseZ, stepXZ, stepY, inX, inY, inZ);
-        // 2. Upsample 5x5x17 -> 64x64x64 with exact vertex alignment (cellCentered = false)
-//        double[] density = Interpolator.intp_sep1d(coarse, inX, inY, inZ, size, size, size, false, false, (u, v, t, w, r) -> {
-////            if (t < 0 || Math.sin(v) < 0) {
-////                return -10.0D;
-////            }
-////            return u + v + t + w + r;
-//            return MthFn.catmullRom(u,v,t,w,r);
-//        });
         double[] density = Interpolator.interpolate(coarse, inX, inY, inZ, size, size, size, false, false);
 
         // 3. Populate chunk blocks: (i = X, j = Z, k = Y)
@@ -57,11 +52,91 @@ public class LevelRandomSourceBeta extends GenVer {
                 }
             }
         }
+		return density;
     }
 	
 	public void populate(byte[] data, long cx, long cy, long cz) {
-		this.fillArr(data, cx, cy, cz);
-		this.populate1(data, cx, cy, cz);
+		double[] p_102303k_ = this.fillArr(data, cx, cy, cz);
+		this.biomeFill(data, p_102303k_, cx, cy, cz);
+	}
+
+	public void biomeFill(byte[] data, double[] density, long cx, long cy, long cz) {
+		final int dirtDepth = 4;
+		final int size = Config.CHUNK_SIZE[0]; // 64
+		for (int i = 0; i < size; i++) {
+			for (int j = 0; j < size; j++) {
+				long wx = cx*size + i;
+				long wz = cz*size + j;
+
+				int run = 0;
+				boolean biomeSet = false;
+				boolean layerSet = false;
+				byte top = Nexus.GRASS;
+				byte sub = Nexus.DIRT;
+				double b1 = 0.0, b2 = 0.0;
+
+				// Optional: per-column mountain lift / wobble if your density generator computes it
+				double colLift = density[i + j] * density[i + j*i];
+				colLift = density[MathHelper.getIndex(i, 40, j, size, size, size)];
+				double wob = 10;
+
+				for (int k = 0; k < size; k++) {
+					double d0 = density[MathHelper.getIndex(i, k, j, size, size, size)];
+					byte block;
+
+					if (d0 <= 0.0D) {
+						block = Nexus.AIR;
+						run = 0;
+					} else {
+						long wy = cy*size + k;
+						run++;
+
+						if (run <= 5) {
+							if (!biomeSet) {
+								biomeSet = true;
+								double val = Noises.noise((double)wx /1400, (double)wz /1400) + d0*d0/191203;
+								//System.out.println(wx + "," + wz + "," + val);
+								if (val < 0.85) {
+									top = sub = Nexus.SAND;
+								} else if (val > 1.4 && val < 1.85) {
+									top = sub = Nexus.SNOW;
+								} else if (val > 1.85) {
+									top = sub = Nexus.ICE;
+								} else if (Nexus.isAutumnForest(wx, wz, val)) {
+									top = Nexus.AUTUMN_GRASS;
+								}
+							}
+
+							byte tp = top;
+							byte sb = sub;
+
+							if (colLift > 1.0) {
+								double alt = Nexus.TBASE - wy + wob;
+								double snowP = MathHelper.smoothstep(0.38 * Nexus.MTN_H, 0.52 * Nexus.MTN_H, alt);
+								double rockP = MathHelper.smoothstep(0.20 * Nexus.MTN_H, 0.34 * Nexus.MTN_H, alt);
+								int hx = (int) wx, hy = (int) wy, hz = (int) wz;
+								if (Noises.hash3(hx, hy, hz, 0x72) < snowP) {
+									tp = sb = Nexus.SNOW;
+								} else if (Noises.hash3(hx, hy, hz, 0x73) < rockP) {
+									tp = sb = Nexus.STONE;
+								}
+							}
+
+							block = (byte) (run == 1 ? tp : sb);
+						} else {
+							if (!layerSet) {
+								layerSet = true;
+								b1 = Caves.layer1(wx, wz);
+								b2 = Caves.layer2(wx, wz);
+							}
+							block = Caves.layerBlock(wy - Nexus.TBASE, b1, b2, (int) wx, (int) wy, (int) wz);
+						}
+					}
+
+					data[i | (k << 6) | (j << 12)] = block;
+				}
+			}
+		}
 	}
 	
 	

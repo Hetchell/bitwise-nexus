@@ -61,6 +61,7 @@ import java.util.LinkedHashMap;
 
 import bitwise.Nexus.Cold;
 import bitwise.Nexus.Pos3;
+import bitwise.util.SplitDecimal;
 
 public final class Activator {
 	

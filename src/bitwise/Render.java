@@ -69,6 +69,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import bitwise.noise.Noises;
+import bitwise.util.Cache;
 
 
 final class Render implements Callable<Void> {

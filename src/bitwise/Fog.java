@@ -11,6 +11,7 @@ import static bitwise.noise.Noises.smoothstep;
 import java.util.Arrays;
 
 import bitwise.terraingen.Basin;
+import bitwise.util.Cache;
 
 final class Fog {
     double r, g, b, dens; // result of the last at()

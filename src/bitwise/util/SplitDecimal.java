@@ -2,7 +2,7 @@ package bitwise.util;
 
 import java.math.BigDecimal;
 
-final class SplitDecimal implements Comparable<SplitDecimal> {
+public final class SplitDecimal implements Comparable<SplitDecimal> {
     private long integerPart;
     private double fractionalPart;
 
